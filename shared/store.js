@@ -1,791 +1,526 @@
-import { createDefaultSamplePlan, generateConversationPlan, STAKES_OPTIONS, TONE_OPTIONS } from './generator.js';
-import { TACTICS } from './tactics.js';
+import {
+  LIKELIHOODS,
+  RISK_LEVELS,
+  SCHEMA_VERSION,
+  createId,
+  migratePlan,
+  migrateStore,
+} from './schema.js';
+import { createSamplePlan } from './seed.js';
+import { getTactic } from './tactics.js';
 
-const ACTIVE_SLOTS_KEY = '5moves:activeSlots:v1';
-const TAB_SLOT_SESSION_KEY = '5moves:tabSlot:v1';
-const STATE_PREFIX = '5moves:state:v1:';
-const HEARTBEAT_TTL_MS = 6000;
-const MAX_UNDO = 25;
+export const STORAGE_KEY = 'five_moves_ahead_v1';
+
+const MAX_UNDO_PER_PLAN = 30;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const VALID_TACTIC_IDS = new Set(TACTICS.map((t) => t.id));
-const VALID_LIKELIHOOD = new Set(['likely', 'possible', 'unlikely']);
-const VALID_RISK = new Set(['low', 'medium', 'high']);
 
-function safeClone(value) {
+function cloneValue(value) {
+  if (typeof structuredClone === 'function') {
+    return structuredClone(value);
+  }
   return JSON.parse(JSON.stringify(value));
 }
 
-function makeShortId(prefix) {
-  return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function readJsonStorage(storage, key, fallback) {
+function getStorage() {
   try {
-    const raw = storage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJsonStorage(storage, key, value) {
-  try {
-    storage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Ignore quota/storage errors in restricted modes
-  }
-}
-
-function resolveTabSlot() {
-  try {
-    const existing = window.sessionStorage.getItem(TAB_SLOT_SESSION_KEY);
-    if (existing) return existing;
-    const now = Date.now();
-    const active = readJsonStorage(window.localStorage, ACTIVE_SLOTS_KEY, {});
-    const primarySeen = Number(active.primary || 0);
-    const slot = primarySeen && now - primarySeen < HEARTBEAT_TTL_MS
-      ? makeShortId('peer')
-      : 'primary';
-    window.sessionStorage.setItem(TAB_SLOT_SESSION_KEY, slot);
-    return slot;
-  } catch {
-    return 'primary';
-  }
-}
-
-function touchSlotHeartbeat(slot) {
-  try {
-    const now = Date.now();
-    const active = readJsonStorage(window.localStorage, ACTIVE_SLOTS_KEY, {});
-    for (const [k, ts] of Object.entries(active)) {
-      if (now - Number(ts) > HEARTBEAT_TTL_MS * 2) delete active[k];
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
     }
-    active[slot] = now;
-    writeJsonStorage(window.localStorage, ACTIVE_SLOTS_KEY, active);
+    if (typeof globalThis !== 'undefined' && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
   } catch {
-    // ignore
+    // Restricted storage environment
   }
+  return null;
 }
 
-function clearSlotHeartbeat(slot) {
-  try {
-    const active = readJsonStorage(window.localStorage, ACTIVE_SLOTS_KEY, {});
-    delete active[slot];
-    writeJsonStorage(window.localStorage, ACTIVE_SLOTS_KEY, active);
-  } catch {
-    // ignore
-  }
-}
-
-function boundString(val, maxLen, fallback = '') {
-  if (typeof val !== 'string') return fallback;
-  const cleaned = val.replace(/\s+/g, ' ').trim();
+function sanitizeText(value, maxLen = 500, fallback = '') {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.replace(/\s+/g, ' ').trim();
   if (!cleaned) return fallback;
   return cleaned.slice(0, maxLen);
 }
 
-/**
- * Strictly validates and sanitizes an incoming shared plan payload.
- * Rejects malformed trees, cyclic graphs, oversized inputs, or prototype pollution keys.
- */
-export function validateIncomingPlan(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, error: 'Incoming plan payload is not a valid object.' };
-  }
-
-  const planId = boundString(raw.id, 80);
-  if (!planId || FORBIDDEN_KEYS.has(planId) || !/^[a-zA-Z0-9._-]+$/.test(planId)) {
-    return { ok: false, error: 'Incoming plan has an invalid ID.' };
-  }
-
-  if (!raw.setup || typeof raw.setup !== 'object' || Array.isArray(raw.setup)) {
-    return { ok: false, error: 'Incoming plan is missing setup metadata.' };
-  }
-
-  const title = boundString(raw.setup.title, 140);
-  const goal = boundString(raw.setup.goal, 600);
-  const counterpart = boundString(raw.setup.counterpart, 140, 'Counterpart');
-  const tone = TONE_OPTIONS.includes(raw.setup.tone) ? raw.setup.tone : 'Collaborative';
-  const stakes = STAKES_OPTIONS.includes(raw.setup.stakes) ? raw.setup.stakes : 'Medium';
-  if (!title || !goal) {
-    return { ok: false, error: 'Incoming plan must include a valid title and goal.' };
-  }
-
-  const objections = Array.isArray(raw.setup.objections)
-    ? raw.setup.objections.slice(0, 8).map((o) => boundString(o, 240)).filter(Boolean)
-    : [];
-
-  const rootId = boundString(raw.rootId, 64);
-  if (!rootId || FORBIDDEN_KEYS.has(rootId)) {
-    return { ok: false, error: 'Incoming plan is missing a valid root node ID.' };
-  }
-
-  if (!raw.nodes || typeof raw.nodes !== 'object' || Array.isArray(raw.nodes)) {
-    return { ok: false, error: 'Incoming plan is missing tree nodes.' };
-  }
-
-  const entries = Object.entries(raw.nodes);
-  if (entries.length < 1 || entries.length > 150) {
-    return { ok: false, error: 'Incoming plan node count is out of allowed bounds (1–150).' };
-  }
-
-  const cleanNodes = Object.create(null);
-  for (const [key, node] of entries) {
-    if (FORBIDDEN_KEYS.has(key) || !/^[a-zA-Z0-9._-]+$/.test(key)) {
-      return { ok: false, error: 'Incoming plan contains an invalid node key.' };
-    }
-    if (!node || typeof node !== 'object' || Array.isArray(node)) {
-      return { ok: false, error: `Node ${key} is invalid.` };
-    }
-    const id = boundString(node.id, 64);
-    if (id !== key) {
-      return { ok: false, error: `Node key mismatch for ${key}.` };
-    }
-    const depth = Number(node.depth);
-    if (!Number.isInteger(depth) || depth < 1 || depth > 5) {
-      return { ok: false, error: `Node ${key} has an invalid depth (${node.depth}).` };
-    }
-    const speaker = node.speaker === 'me' || node.speaker === 'them' ? node.speaker : null;
-    if (!speaker) {
-      return { ok: false, error: `Node ${key} has an invalid speaker.` };
-    }
-    const line = boundString(node.line, 800);
-    if (!line) {
-      return { ok: false, error: `Node ${key} is missing a spoken line.` };
-    }
-    const reason = boundString(node.reason, 500, '');
-    const tacticId = VALID_TACTIC_IDS.has(node.tacticId) ? node.tacticId : 'tactical-empathy';
-    const likelihood = VALID_LIKELIHOOD.has(node.likelihood) ? node.likelihood : 'possible';
-    const risk = VALID_RISK.has(node.risk) ? node.risk : 'medium';
-    const parentId = node.parentId === null ? null : boundString(node.parentId, 64, null);
-    const children = Array.isArray(node.children)
-      ? node.children.slice(0, 12).map((c) => boundString(c, 64)).filter((c) => c && !FORBIDDEN_KEYS.has(c))
-      : [];
-
-    cleanNodes[id] = {
-      id,
-      parentId,
-      depth,
-      speaker,
-      line,
-      reason,
-      tacticId,
-      likelihood,
-      risk,
-      children,
-    };
-  }
-
-  if (!cleanNodes[rootId]) {
-    return { ok: false, error: 'Incoming plan root node does not exist.' };
-  }
-
-  // Verify graph is acyclic and all child references exist
-  const visiting = new Set();
-  const visited = new Set();
-  function checkCycle(id) {
-    if (visiting.has(id)) return false;
-    if (visited.has(id)) return true;
-    const node = cleanNodes[id];
-    if (!node) return false;
-    visiting.add(id);
-    for (const cid of node.children) {
-      if (!cleanNodes[cid] || !checkCycle(cid)) return false;
-    }
-    visiting.delete(id);
-    visited.add(id);
-    return true;
-  }
-
-  if (!checkCycle(rootId)) {
-    return { ok: false, error: 'Incoming plan contains broken links or a cycle.' };
-  }
-
-  const now = new Date().toISOString();
-  const ownerDeviceId = boundString(raw.ownership?.ownerDeviceId, 80, 'remote-peer');
-  const ownerDeviceName = boundString(raw.ownership?.ownerDeviceName, 80, 'Remote Partner');
-
-  const sanitizedPlan = {
-    id: planId,
-    createdAt: boundString(raw.createdAt, 40, now),
-    updatedAt: boundString(raw.updatedAt, 40, now),
-    setup: {
-      title,
-      goal,
-      counterpart,
-      tone,
-      stakes,
-      objections,
+function createInitialState() {
+  const sample = createSamplePlan();
+  return migrateStore({
+    schemaVersion: SCHEMA_VERSION,
+    deviceId: createId('dev'),
+    deviceName: 'This Device',
+    activePlanId: sample.id,
+    plans: {
+      [sample.id]: sample,
     },
-    rootId,
-    nodes: { ...cleanNodes },
-    collapsedNodeIds: [],
-    rehearsal: {
-      visitedNodeIds: [],
-      completedLeafIds: [],
-      sessions: 0,
-      lastRunAt: null,
-    },
-    ownership: {
-      ownerDeviceId,
-      ownerDeviceName,
-      source: 'shared',
-      receivedFromDeviceId: null,
-      receivedFromDeviceName: null,
-    },
-    sharing: {
-      enabled: false,
-      allowedPeerIds: [],
-    },
-  };
+    pairedDevices: [],
+  });
+}
 
-  return { ok: true, plan: sanitizedPlan };
+function loadPersistedState() {
+  const storage = getStorage();
+  if (!storage) return createInitialState();
+
+  try {
+    const raw = storage.getItem(STORAGE_KEY);
+    if (!raw) return createInitialState();
+    const parsed = JSON.parse(raw);
+    const migrated = migrateStore(parsed);
+    if (!migrated.plans || Object.keys(migrated.plans).length === 0) {
+      const sample = createSamplePlan();
+      migrated.plans = { [sample.id]: sample };
+      migrated.activePlanId = sample.id;
+    } else if (!migrated.activePlanId || !migrated.plans[migrated.activePlanId]) {
+      migrated.activePlanId = Object.keys(migrated.plans)[0];
+    }
+    return migrated;
+  } catch {
+    return createInitialState();
+  }
 }
 
 export function createStore() {
-  const tabSlot = resolveTabSlot();
-  const storageKey = `${STATE_PREFIX}${tabSlot}`;
-  touchSlotHeartbeat(tabSlot);
-  const heartbeatTimer = window.setInterval(() => touchSlotHeartbeat(tabSlot), 2000);
-  const releaseSlot = () => {
-    window.clearInterval(heartbeatTimer);
-    clearSlotHeartbeat(tabSlot);
-  };
-  window.addEventListener('pagehide', releaseSlot, { once: true });
-  window.addEventListener('beforeunload', releaseSlot, { once: true });
-
+  let state = loadPersistedState();
   const listeners = new Set();
-  const undoStack = [];
+  const undoStacks = new Map();
 
-  function createInitialState() {
-    const isPrimary = tabSlot === 'primary';
-    const deviceId = isPrimary ? makeShortId('dev-host') : makeShortId('dev-peer');
-    const deviceName = isPrimary ? 'Primary Device' : 'Partner Device';
-    const sample = createDefaultSamplePlan({ deviceId, deviceName });
-    return {
-      deviceId,
-      deviceName,
-      plans: [sample],
-      activePlanId: sample.id,
-      selectedNodeByPlan: { [sample.id]: sample.rootId },
-      pairedDevices: [],
-    };
+  function persist() {
+    const storage = getStorage();
+    if (!storage) return;
+    try {
+      storage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
   }
 
-  function loadState() {
-    const saved = readJsonStorage(window.localStorage, storageKey, null);
-    if (!saved || typeof saved !== 'object' || !Array.isArray(saved.plans)) {
-      return createInitialState();
-    }
-    const base = createInitialState();
-    const plans = saved.plans.length ? saved.plans : base.plans;
-    // Normalize ownership & sharing fields on loaded plans
-    for (const p of plans) {
-      if (!p.ownership) {
-        p.ownership = {
-          ownerDeviceId: saved.deviceId || base.deviceId,
-          ownerDeviceName: saved.deviceName || base.deviceName,
-          source: 'local',
-          receivedFromDeviceId: null,
-          receivedFromDeviceName: null,
-        };
-      }
-      if (!p.sharing) {
-        p.sharing = { enabled: false, allowedPeerIds: [] };
-      }
-      if (!p.rehearsal) {
-        p.rehearsal = { visitedNodeIds: [], completedLeafIds: [], sessions: 0, lastRunAt: null };
-      }
-      if (!Array.isArray(p.collapsedNodeIds)) {
-        p.collapsedNodeIds = [];
-      }
-    }
-    const activePlanId = plans.some((p) => p.id === saved.activePlanId)
-      ? saved.activePlanId
-      : plans[0].id;
-    return {
-      deviceId: typeof saved.deviceId === 'string' && saved.deviceId ? saved.deviceId : base.deviceId,
-      deviceName: typeof saved.deviceName === 'string' && saved.deviceName ? saved.deviceName : base.deviceName,
-      plans,
-      activePlanId,
-      selectedNodeByPlan: saved.selectedNodeByPlan && typeof saved.selectedNodeByPlan === 'object'
-        ? saved.selectedNodeByPlan
-        : { [activePlanId]: plans[0].rootId },
-      pairedDevices: Array.isArray(saved.pairedDevices) ? saved.pairedDevices : [],
-    };
-  }
-
-  let state = loadState();
-  writeJsonStorage(window.localStorage, storageKey, state);
-
-  function persistAndNotify() {
-    writeJsonStorage(window.localStorage, storageKey, state);
-    for (const fn of listeners) {
+  function notify(meta = {}) {
+    const snapshot = state;
+    for (const listener of listeners) {
       try {
-        fn(state);
-      } catch (err) {
-        console.error('Store subscriber error:', err);
+        listener(snapshot, meta);
+      } catch {
+        // Isolate subscriber errors
       }
     }
   }
 
-  function pushUndoSnapshot() {
-    undoStack.push(safeClone({
-      plans: state.plans,
-      activePlanId: state.activePlanId,
-      selectedNodeByPlan: state.selectedNodeByPlan,
-    }));
-    if (undoStack.length > MAX_UNDO) undoStack.shift();
+  function commit(meta = {}) {
+    persist();
+    notify(meta);
   }
 
-  function findPlan(planId) {
-    return state.plans.find((p) => p.id === planId) || null;
+  function ensureValidActivePlanId() {
+    const planIds = Object.keys(state.plans);
+    if (planIds.length === 0) {
+      const sample = createSamplePlan();
+      state.plans[sample.id] = sample;
+      state.activePlanId = sample.id;
+      return;
+    }
+    if (!state.activePlanId || !state.plans[state.activePlanId]) {
+      state.activePlanId = planIds[0];
+    }
+  }
+
+  function pushUndo(plan) {
+    if (!plan || !plan.id) return;
+    const stack = undoStacks.get(plan.id) || [];
+    stack.push(cloneValue(plan));
+    if (stack.length > MAX_UNDO_PER_PLAN) {
+      stack.shift();
+    }
+    undoStacks.set(plan.id, stack);
+  }
+
+  // Persist initial seeded/migrated state if storage was empty
+  persist();
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('storage', (event) => {
+      if (event.key !== STORAGE_KEY || !event.newValue) return;
+      try {
+        const next = migrateStore(JSON.parse(event.newValue));
+        if (next && next.plans && Object.keys(next.plans).length > 0) {
+          state = next;
+          ensureValidActivePlanId();
+          notify({ type: 'external_storage_sync' });
+        }
+      } catch {
+        // Ignore malformed external updates
+      }
+    });
+  }
+
+  function getState() {
+    return state;
   }
 
   function getActivePlan() {
-    return findPlan(state.activePlanId) || state.plans[0] || null;
+    ensureValidActivePlanId();
+    return state.plans[state.activePlanId] || null;
   }
 
-  function getSelectedNodeId(planId = state.activePlanId) {
-    const plan = findPlan(planId);
-    if (!plan) return null;
-    const candidate = state.selectedNodeByPlan[plan.id];
-    if (candidate && plan.nodes[candidate]) return candidate;
-    return plan.rootId;
+  function subscribe(fn) {
+    if (typeof fn !== 'function') {
+      return () => {};
+    }
+    listeners.add(fn);
+    return () => {
+      listeners.delete(fn);
+    };
+  }
+
+  function setActivePlan(planId) {
+    if (!planId || FORBIDDEN_KEYS.has(planId) || !state.plans[planId]) {
+      return null;
+    }
+    state.activePlanId = planId;
+    commit({ type: 'setActivePlan', planId });
+    return state.plans[planId];
+  }
+
+  function createPlan(planInput) {
+    const migrated = migratePlan(planInput || {});
+    if (!migrated.id || FORBIDDEN_KEYS.has(migrated.id) || state.plans[migrated.id]) {
+      migrated.id = createId('plan');
+    }
+    const now = new Date().toISOString();
+    migrated.createdAt = migrated.createdAt || now;
+    migrated.updatedAt = now;
+
+    state.plans[migrated.id] = migrated;
+    state.activePlanId = migrated.id;
+    undoStacks.delete(migrated.id);
+    commit({ type: 'createPlan', planId: migrated.id });
+    return migrated;
+  }
+
+  function duplicatePlan(planId = state.activePlanId) {
+    const source = state.plans[planId];
+    if (!source) return null;
+
+    const copy = cloneValue(source);
+    const now = new Date().toISOString();
+    copy.id = createId('plan');
+    copy.createdAt = now;
+    copy.updatedAt = now;
+    copy.sharedFrom = null;
+    if (copy.setup) {
+      const baseTitle = sanitizeText(copy.setup.title, 120, 'Untitled Plan');
+      copy.setup.title = `${baseTitle} (Copy)`;
+    }
+
+    const migrated = migratePlan(copy);
+    state.plans[migrated.id] = migrated;
+    state.activePlanId = migrated.id;
+    commit({ type: 'duplicatePlan', planId: migrated.id });
+    return migrated;
+  }
+
+  function deletePlan(planId) {
+    if (!planId || !state.plans[planId]) return false;
+    delete state.plans[planId];
+    undoStacks.delete(planId);
+    ensureValidActivePlanId();
+    commit({ type: 'deletePlan', planId });
+    return true;
+  }
+
+  function resetToSample() {
+    const sample = createSamplePlan();
+    state.plans[sample.id] = sample;
+    state.activePlanId = sample.id;
+    undoStacks.delete(sample.id);
+    commit({ type: 'resetToSample', planId: sample.id });
+    return sample;
+  }
+
+  function updateNode(nodeId, patch) {
+    const plan = getActivePlan();
+    if (!plan || !nodeId || !plan.nodes[nodeId] || !patch || typeof patch !== 'object') {
+      return null;
+    }
+
+    pushUndo(plan);
+    const node = plan.nodes[nodeId];
+
+    if (patch.label !== undefined) {
+      node.label = sanitizeText(patch.label, 120, node.label);
+    }
+    if (patch.line !== undefined) {
+      node.line = sanitizeText(patch.line, 800, node.line);
+    }
+    if (patch.reason !== undefined) {
+      node.reason = sanitizeText(patch.reason, 400, node.reason);
+    }
+    if (patch.tacticId !== undefined) {
+      const tactic = getTactic(patch.tacticId);
+      if (tactic) {
+        node.tacticId = tactic.id;
+      }
+    }
+    if (patch.likelihood !== undefined && LIKELIHOODS.includes(patch.likelihood)) {
+      node.likelihood = patch.likelihood;
+    }
+    if (patch.riskLevel !== undefined && RISK_LEVELS.includes(patch.riskLevel)) {
+      node.riskLevel = patch.riskLevel;
+    }
+    if (patch.collapsed !== undefined) {
+      node.collapsed = Boolean(patch.collapsed);
+    }
+    if (patch.speaker === 'me' || patch.speaker === 'them') {
+      node.speaker = patch.speaker;
+    }
+
+    plan.updatedAt = new Date().toISOString();
+    commit({ type: 'updateNode', planId: plan.id, nodeId });
+    return node;
+  }
+
+  function addChildBranch(parentId, nodeData = {}) {
+    const plan = getActivePlan();
+    if (!plan || !parentId || !plan.nodes[parentId]) return null;
+
+    const parent = plan.nodes[parentId];
+    if (parent.depth >= 5) return null;
+
+    pushUndo(plan);
+
+    let childId = typeof nodeData.id === 'string' && !FORBIDDEN_KEYS.has(nodeData.id)
+      ? nodeData.id
+      : createId('node');
+    if (plan.nodes[childId]) {
+      childId = createId('node');
+    }
+
+    const tactic = getTactic(nodeData.tacticId);
+    const speaker = (nodeData.speaker === 'me' || nodeData.speaker === 'them')
+      ? nodeData.speaker
+      : (parent.speaker === 'me' ? 'them' : 'me');
+
+    const newNode = {
+      id: childId,
+      parentId: parent.id,
+      depth: parent.depth + 1,
+      speaker,
+      label: sanitizeText(nodeData.label, 120, 'New Branch'),
+      line: sanitizeText(nodeData.line, 800, 'State your next move clearly.'),
+      reason: sanitizeText(nodeData.reason, 400, 'Keeps the conversation moving forward.'),
+      tacticId: tactic ? tactic.id : 'reframe',
+      likelihood: LIKELIHOODS.includes(nodeData.likelihood) ? nodeData.likelihood : 'neutral',
+      riskLevel: RISK_LEVELS.includes(nodeData.riskLevel) ? nodeData.riskLevel : 'medium',
+      collapsed: false,
+      rehearsedCount: 0,
+      childIds: [],
+    };
+
+    plan.nodes[childId] = newNode;
+    parent.childIds = Array.isArray(parent.childIds) ? [...parent.childIds, childId] : [childId];
+    parent.collapsed = false;
+    plan.updatedAt = new Date().toISOString();
+
+    commit({ type: 'addChildBranch', planId: plan.id, parentId, nodeId: childId });
+    return newNode;
+  }
+
+  function deleteBranch(nodeId) {
+    const plan = getActivePlan();
+    if (!plan || !nodeId || nodeId === plan.rootId || !plan.nodes[nodeId]) {
+      return false;
+    }
+
+    pushUndo(plan);
+
+    const toDelete = new Set();
+    const queue = [nodeId];
+    while (queue.length > 0) {
+      const currentId = queue.shift();
+      if (toDelete.has(currentId)) continue;
+      toDelete.add(currentId);
+      const current = plan.nodes[currentId];
+      if (current && Array.isArray(current.childIds)) {
+        for (const cid of current.childIds) {
+          if (plan.nodes[cid]) queue.push(cid);
+        }
+      }
+    }
+
+    const targetNode = plan.nodes[nodeId];
+    const parent = targetNode.parentId ? plan.nodes[targetNode.parentId] : null;
+    if (parent && Array.isArray(parent.childIds)) {
+      parent.childIds = parent.childIds.filter((id) => !toDelete.has(id));
+    }
+
+    for (const id of toDelete) {
+      delete plan.nodes[id];
+    }
+
+    plan.updatedAt = new Date().toISOString();
+    commit({ type: 'deleteBranch', planId: plan.id, nodeId });
+    return true;
+  }
+
+  function toggleCollapse(nodeId) {
+    const plan = getActivePlan();
+    if (!plan || !nodeId || !plan.nodes[nodeId]) return false;
+
+    const node = plan.nodes[nodeId];
+    node.collapsed = !node.collapsed;
+    commit({ type: 'toggleCollapse', planId: plan.id, nodeId, collapsed: node.collapsed });
+    return node.collapsed;
+  }
+
+  function setLikelihood(nodeId, likelihood) {
+    if (!LIKELIHOODS.includes(likelihood)) return null;
+    return updateNode(nodeId, { likelihood });
+  }
+
+  function recordRehearsalVisit(nodeId) {
+    const plan = getActivePlan();
+    if (!plan || !nodeId || !plan.nodes[nodeId]) return 0;
+
+    const node = plan.nodes[nodeId];
+    node.rehearsedCount = (Number(node.rehearsedCount) || 0) + 1;
+    plan.updatedAt = new Date().toISOString();
+    commit({ type: 'recordRehearsalVisit', planId: plan.id, nodeId });
+    return node.rehearsedCount;
+  }
+
+  function resetRehearsalCounts(planId = state.activePlanId) {
+    const plan = state.plans[planId];
+    if (!plan || !plan.nodes) return false;
+
+    for (const node of Object.values(plan.nodes)) {
+      node.rehearsedCount = 0;
+    }
+    plan.updatedAt = new Date().toISOString();
+    commit({ type: 'resetRehearsalCounts', planId: plan.id });
+    return true;
+  }
+
+  function canUndo() {
+    const plan = getActivePlan();
+    if (!plan) return false;
+    const stack = undoStacks.get(plan.id);
+    return Array.isArray(stack) && stack.length > 0;
+  }
+
+  function undo() {
+    const plan = getActivePlan();
+    if (!plan) return false;
+    const stack = undoStacks.get(plan.id);
+    if (!stack || stack.length === 0) return false;
+
+    const previous = stack.pop();
+    state.plans[plan.id] = migratePlan(previous);
+    commit({ type: 'undo', planId: plan.id });
+    return true;
+  }
+
+  function upsertSharedPlan(planInput, peerMeta = null) {
+    if (!planInput || typeof planInput !== 'object') return null;
+    const normalized = migratePlan(planInput);
+    if (!normalized.id || FORBIDDEN_KEYS.has(normalized.id)) {
+      normalized.id = createId('plan');
+    }
+    if (peerMeta && (peerMeta.deviceName || peerMeta.peerId)) {
+      normalized.sharedFrom = sanitizeText(
+        peerMeta.deviceName || peerMeta.peerId,
+        120,
+        normalized.sharedFrom || 'Peer'
+      );
+    }
+    normalized.updatedAt = new Date().toISOString();
+
+    state.plans[normalized.id] = normalized;
+    if (peerMeta && peerMeta.setActive) {
+      state.activePlanId = normalized.id;
+    } else {
+      ensureValidActivePlanId();
+    }
+
+    if (peerMeta && peerMeta.peerId) {
+      const device = state.pairedDevices.find((d) => d.peerId === peerMeta.peerId);
+      if (device) {
+        device.lastSyncedAt = normalized.updatedAt;
+      }
+    }
+
+    commit({ type: 'upsertSharedPlan', planId: normalized.id });
+    return normalized;
+  }
+
+  function addPairedDevice(deviceInput) {
+    if (!deviceInput || typeof deviceInput !== 'object') return null;
+    const peerId = sanitizeText(deviceInput.peerId, 80);
+    if (!peerId || FORBIDDEN_KEYS.has(peerId)) return null;
+
+    const now = new Date().toISOString();
+    const transport = ['broadcast', 'webrtc', 'invite'].includes(deviceInput.transport)
+      ? deviceInput.transport
+      : 'broadcast';
+
+    const record = {
+      peerId,
+      deviceName: sanitizeText(deviceInput.deviceName, 80, 'Teammate Device'),
+      roomCode: sanitizeText(deviceInput.roomCode, 24, ''),
+      transport,
+      pairedAt: deviceInput.pairedAt || now,
+      lastSyncedAt: deviceInput.lastSyncedAt || now,
+    };
+
+    const existingIdx = state.pairedDevices.findIndex((d) => d.peerId === peerId);
+    if (existingIdx >= 0) {
+      state.pairedDevices[existingIdx] = {
+        ...state.pairedDevices[existingIdx],
+        ...record,
+      };
+    } else {
+      state.pairedDevices.push(record);
+    }
+
+    commit({ type: 'addPairedDevice', peerId });
+    return record;
+  }
+
+  function removePairedDevice(peerId) {
+    const before = state.pairedDevices.length;
+    state.pairedDevices = state.pairedDevices.filter((d) => d.peerId !== peerId);
+    if (state.pairedDevices.length === before) return false;
+    commit({ type: 'removePairedDevice', peerId });
+    return true;
+  }
+
+  function setDeviceName(name) {
+    const cleaned = sanitizeText(name, 80, 'This Device');
+    state.deviceName = cleaned;
+    commit({ type: 'setDeviceName', deviceName: cleaned });
+    return cleaned;
   }
 
   return {
-    getState() {
-      return state;
-    },
-
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-
-    getPlans() {
-      return state.plans;
-    },
-
-    getPlanById(planId) {
-      return findPlan(planId);
-    },
-
+    getState,
     getActivePlan,
-
-    setActivePlan(planId) {
-      const plan = findPlan(planId);
-      if (!plan) return false;
-      state.activePlanId = plan.id;
-      if (!state.selectedNodeByPlan[plan.id] || !plan.nodes[state.selectedNodeByPlan[plan.id]]) {
-        state.selectedNodeByPlan[plan.id] = plan.rootId;
-      }
-      persistAndNotify();
-      return true;
-    },
-
-    setDeviceName(name) {
-      const cleaned = boundString(name, 60);
-      if (!cleaned) return;
-      state.deviceName = cleaned;
-      persistAndNotify();
-    },
-
-    createAndActivatePlan(setupInput) {
-      pushUndoSnapshot();
-      const plan = generateConversationPlan(setupInput, {
-        deviceId: state.deviceId,
-        deviceName: state.deviceName,
-      });
-      state.plans.unshift(plan);
-      state.activePlanId = plan.id;
-      state.selectedNodeByPlan[plan.id] = plan.rootId;
-      persistAndNotify();
-      return plan;
-    },
-
-    duplicatePlan(planId) {
-      const source = findPlan(planId);
-      if (!source) return null;
-      pushUndoSnapshot();
-      const copy = safeClone(source);
-      const now = new Date().toISOString();
-      copy.id = makeShortId('plan');
-      copy.createdAt = now;
-      copy.updatedAt = now;
-      copy.setup.title = `${source.setup.title} (Copy)`;
-      copy.ownership = {
-        ownerDeviceId: state.deviceId,
-        ownerDeviceName: state.deviceName,
-        source: 'local',
-        receivedFromDeviceId: null,
-        receivedFromDeviceName: null,
-      };
-      // Copies start private by default
-      copy.sharing = { enabled: false, allowedPeerIds: [] };
-      state.plans.unshift(copy);
-      state.activePlanId = copy.id;
-      state.selectedNodeByPlan[copy.id] = copy.rootId;
-      persistAndNotify();
-      return copy;
-    },
-
-    deletePlan(planId) {
-      if (state.plans.length <= 1) return false;
-      const idx = state.plans.findIndex((p) => p.id === planId);
-      if (idx === -1) return false;
-      pushUndoSnapshot();
-      state.plans.splice(idx, 1);
-      delete state.selectedNodeByPlan[planId];
-      if (state.activePlanId === planId) {
-        state.activePlanId = state.plans[0].id;
-      }
-      persistAndNotify();
-      return true;
-    },
-
-    getSelectedNodeId,
-
-    setSelectedNode(nodeId) {
-      const plan = getActivePlan();
-      if (!plan || !plan.nodes[nodeId]) return;
-      state.selectedNodeByPlan[plan.id] = nodeId;
-      persistAndNotify();
-    },
-
-    toggleCollapse(nodeId) {
-      const plan = getActivePlan();
-      if (!plan || !plan.nodes[nodeId]) return;
-      const set = new Set(plan.collapsedNodeIds || []);
-      if (set.has(nodeId)) set.delete(nodeId);
-      else set.add(nodeId);
-      plan.collapsedNodeIds = [...set];
-      persistAndNotify();
-    },
-
-    setAllCollapsed(collapsed, minDepth = 1) {
-      const plan = getActivePlan();
-      if (!plan) return;
-      if (!collapsed) {
-        plan.collapsedNodeIds = [];
-      } else {
-        plan.collapsedNodeIds = Object.values(plan.nodes)
-          .filter((n) => n.depth >= minDepth && (n.children || []).length > 0)
-          .map((n) => n.id);
-      }
-      persistAndNotify();
-    },
-
-    updateNode(nodeId, patch, { recordUndo = true, silent = false } = {}) {
-      const plan = getActivePlan();
-      if (!plan || !plan.nodes[nodeId]) return null;
-      if (recordUndo) pushUndoSnapshot();
-      const node = plan.nodes[nodeId];
-      if (typeof patch.line === 'string') {
-        node.line = patch.line.slice(0, 800);
-      }
-      if (typeof patch.reason === 'string') {
-        node.reason = patch.reason.slice(0, 500);
-      }
-      if (patch.tacticId && VALID_TACTIC_IDS.has(patch.tacticId)) {
-        node.tacticId = patch.tacticId;
-      }
-      if (patch.likelihood && VALID_LIKELIHOOD.has(patch.likelihood)) {
-        node.likelihood = patch.likelihood;
-      }
-      if (patch.risk && VALID_RISK.has(patch.risk)) {
-        node.risk = patch.risk;
-      }
-      plan.updatedAt = new Date().toISOString();
-      if (silent) {
-        writeJsonStorage(window.localStorage, storageKey, state);
-      } else {
-        persistAndNotify();
-      }
-      return node;
-    },
-
-    addChildNode(parentId, input = {}) {
-      const plan = getActivePlan();
-      const parent = plan?.nodes[parentId];
-      if (!plan || !parent || parent.depth >= 5) return null;
-      pushUndoSnapshot();
-      const depth = parent.depth + 1;
-      const speaker = depth % 2 === 1 ? 'me' : 'them';
-      const id = makeShortId(`n${depth}`);
-      const newNode = {
-        id,
-        parentId: parent.id,
-        depth,
-        speaker,
-        line: boundString(
-          input.line,
-          800,
-          speaker === 'me'
-            ? 'Here is an alternative framing that addresses your concern directly.'
-            : '“What if we still have reservations about how this plays out?”',
-        ),
-        reason: boundString(
-          input.reason,
-          500,
-          speaker === 'me'
-            ? 'Custom tactical response added to strengthen this branch.'
-            : 'Custom counterpart objection added for extra preparation.',
-        ),
-        tacticId: VALID_TACTIC_IDS.has(input.tacticId) ? input.tacticId : 'calibrated-question',
-        likelihood: VALID_LIKELIHOOD.has(input.likelihood) ? input.likelihood : 'possible',
-        risk: VALID_RISK.has(input.risk) ? input.risk : 'medium',
-        children: [],
-      };
-      plan.nodes[id] = newNode;
-      parent.children.push(id);
-      // Ensure parent is expanded so the new child is visible
-      plan.collapsedNodeIds = (plan.collapsedNodeIds || []).filter((cid) => cid !== parent.id);
-      plan.updatedAt = new Date().toISOString();
-      state.selectedNodeByPlan[plan.id] = id;
-      persistAndNotify();
-      return newNode;
-    },
-
-    pruneNode(nodeId) {
-      const plan = getActivePlan();
-      const target = plan?.nodes[nodeId];
-      if (!plan || !target || nodeId === plan.rootId) return false;
-      pushUndoSnapshot();
-
-      const toDelete = new Set();
-      function collect(id) {
-        if (toDelete.has(id) || !plan.nodes[id]) return;
-        toDelete.add(id);
-        for (const cid of plan.nodes[id].children || []) collect(cid);
-      }
-      collect(nodeId);
-
-      const parent = target.parentId ? plan.nodes[target.parentId] : null;
-      if (parent) {
-        parent.children = parent.children.filter((cid) => cid !== nodeId);
-      }
-      for (const id of toDelete) {
-        delete plan.nodes[id];
-      }
-      plan.collapsedNodeIds = (plan.collapsedNodeIds || []).filter((id) => !toDelete.has(id));
-      if (plan.rehearsal) {
-        plan.rehearsal.visitedNodeIds = (plan.rehearsal.visitedNodeIds || []).filter((id) => !toDelete.has(id));
-        plan.rehearsal.completedLeafIds = (plan.rehearsal.completedLeafIds || []).filter((id) => !toDelete.has(id));
-      }
-      state.selectedNodeByPlan[plan.id] = parent ? parent.id : plan.rootId;
-      plan.updatedAt = new Date().toISOString();
-      persistAndNotify();
-      return true;
-    },
-
-    recordRehearsalVisit(nodeIds = [], completedLeafId = null) {
-      const plan = getActivePlan();
-      if (!plan) return;
-      if (!plan.rehearsal) {
-        plan.rehearsal = { visitedNodeIds: [], completedLeafIds: [], sessions: 0, lastRunAt: null };
-      }
-      const visited = new Set(plan.rehearsal.visitedNodeIds || []);
-      for (const id of nodeIds) {
-        if (plan.nodes[id]) visited.add(id);
-      }
-      plan.rehearsal.visitedNodeIds = [...visited];
-      if (completedLeafId && plan.nodes[completedLeafId]) {
-        const leaves = new Set(plan.rehearsal.completedLeafIds || []);
-        leaves.add(completedLeafId);
-        plan.rehearsal.completedLeafIds = [...leaves];
-        plan.rehearsal.sessions = (plan.rehearsal.sessions || 0) + 1;
-        plan.rehearsal.lastRunAt = new Date().toISOString();
-      }
-      persistAndNotify();
-    },
-
-    resetRehearsalHistory() {
-      const plan = getActivePlan();
-      if (!plan) return;
-      plan.rehearsal = {
-        visitedNodeIds: [],
-        completedLeafIds: [],
-        sessions: 0,
-        lastRunAt: null,
-      };
-      persistAndNotify();
-    },
-
-    // --- Sharing Consent & Paired Devices ---
-
-    isPairedDevice(peerId) {
-      return state.pairedDevices.some((d) => d.deviceId === peerId);
-    },
-
-    addPairedDevice(peer) {
-      if (!peer || !peer.deviceId || peer.deviceId === state.deviceId) return null;
-      const cleaned = {
-        deviceId: boundString(peer.deviceId, 80),
-        deviceName: boundString(peer.deviceName, 60, 'Partner Device'),
-        pairedAt: peer.pairedAt || new Date().toISOString(),
-        roomCode: boundString(peer.roomCode || '', 20, ''),
-      };
-      const idx = state.pairedDevices.findIndex((d) => d.deviceId === cleaned.deviceId);
-      if (idx >= 0) {
-        state.pairedDevices[idx] = { ...state.pairedDevices[idx], ...cleaned };
-      } else {
-        state.pairedDevices.push(cleaned);
-      }
-      persistAndNotify();
-      return cleaned;
-    },
-
-    removePairedDevice(peerId) {
-      if (!peerId) return false;
-      const before = state.pairedDevices.length;
-      state.pairedDevices = state.pairedDevices.filter((d) => d.deviceId !== peerId);
-      // Revoke peer from all plan sharing lists
-      for (const plan of state.plans) {
-        if (plan.sharing && Array.isArray(plan.sharing.allowedPeerIds)) {
-          plan.sharing.allowedPeerIds = plan.sharing.allowedPeerIds.filter((id) => id !== peerId);
-        }
-      }
-      if (state.pairedDevices.length !== before) {
-        persistAndNotify();
-        return true;
-      }
-      return false;
-    },
-
-    setPlanSharingConsent(planId, enabled, allowedPeerIds = null) {
-      const plan = findPlan(planId);
-      if (!plan) return false;
-      const pairedIds = new Set(state.pairedDevices.map((d) => d.deviceId));
-      const nextAllowed = Array.isArray(allowedPeerIds)
-        ? allowedPeerIds.filter((id) => pairedIds.has(id))
-        : (enabled ? [...pairedIds] : []);
-      plan.sharing = {
-        enabled: Boolean(enabled),
-        allowedPeerIds: nextAllowed,
-      };
-      persistAndNotify();
-      return true;
-    },
-
-    authorizePeerForPlan(planId, peerId) {
-      const plan = findPlan(planId);
-      if (!plan || !peerId) return false;
-      if (!plan.sharing) plan.sharing = { enabled: false, allowedPeerIds: [] };
-      plan.sharing.enabled = true;
-      const set = new Set(plan.sharing.allowedPeerIds || []);
-      set.add(peerId);
-      plan.sharing.allowedPeerIds = [...set];
-      persistAndNotify();
-      return true;
-    },
-
-    getAuthorizedPeersForPlan(planId) {
-      const plan = findPlan(planId);
-      if (!plan || !plan.sharing?.enabled) return [];
-      const pairedIds = new Set(state.pairedDevices.map((d) => d.deviceId));
-      return (plan.sharing.allowedPeerIds || []).filter((id) => pairedIds.has(id));
-    },
-
-    isPlanSharedWithPeer(planId, peerId) {
-      return this.getAuthorizedPeersForPlan(planId).includes(peerId);
-    },
-
-    /**
-     * Validates an incoming shared plan, verifies sender authorization,
-     * resolves local ID conflicts without overwriting locally owned plans,
-     * and upserts it into the store.
-     */
-    upsertSharedPlan(rawPlan, senderInfo = null) {
-      // Authorization check unless explicitly marked manual import
-      if (senderInfo && !senderInfo.manualImport) {
-        if (!senderInfo.deviceId || !this.isPairedDevice(senderInfo.deviceId)) {
-          return { ok: false, error: 'Blocked plan from an unpaired device.' };
-        }
-      }
-
-      const validation = validateIncomingPlan(rawPlan);
-      if (!validation.ok) {
-        return { ok: false, error: validation.error };
-      }
-
-      const incoming = validation.plan;
-      const senderId = senderInfo?.deviceId || incoming.ownership.ownerDeviceId;
-      const senderName = senderInfo?.deviceName || incoming.ownership.ownerDeviceName;
-      incoming.ownership.receivedFromDeviceId = senderId;
-      incoming.ownership.receivedFromDeviceName = senderName;
-      if (senderId && this.isPairedDevice(senderId)) {
-        // Allow two-way rehearsal/plan sync only with the authorized paired sender who shared it
-        incoming.sharing = {
-          enabled: true,
-          allowedPeerIds: [senderId],
-        };
-      }
-
-      let conflictRenamed = false;
-      const existing = findPlan(incoming.id);
-
-      if (existing) {
-        const isOwnedLocally = existing.ownership?.ownerDeviceId === state.deviceId
-          && existing.ownership?.source === 'local';
-        const isSameSharedOrigin = existing.ownership?.source === 'shared'
-          && existing.ownership?.ownerDeviceId === incoming.ownership.ownerDeviceId;
-
-        if (isOwnedLocally) {
-          // Never overwrite a locally owned plan on ID collision!
-          const suffix = String(senderId || 'peer').replace(/[^a-zA-Z0-9]/g, '').slice(-6) || 'peer';
-          incoming.id = `${incoming.id}--shared-${suffix}`;
-          incoming.setup.title = `${incoming.setup.title} (Shared)`;
-          conflictRenamed = true;
-        } else if (isSameSharedOrigin) {
-          // Safe in-place update preserving local rehearsal progress and collapsed nodes
-          const idx = state.plans.findIndex((p) => p.id === existing.id);
-          incoming.rehearsal = existing.rehearsal || incoming.rehearsal;
-          incoming.collapsedNodeIds = existing.collapsedNodeIds || [];
-          state.plans[idx] = incoming;
-          if (!state.selectedNodeByPlan[incoming.id] || !incoming.nodes[state.selectedNodeByPlan[incoming.id]]) {
-            state.selectedNodeByPlan[incoming.id] = incoming.rootId;
-          }
-          persistAndNotify();
-          return { ok: true, plan: incoming, conflictRenamed: false, updated: true };
-        } else {
-          // Collision with another peer's plan ID
-          const suffix = makeShortId('copy').slice(-6);
-          incoming.id = `${incoming.id}--${suffix}`;
-          conflictRenamed = true;
-        }
-      }
-
-      // Check if conflict-renamed copy already exists from same sender
-      const existingRenamedIdx = state.plans.findIndex(
-        (p) => p.id === incoming.id && p.ownership?.source === 'shared',
-      );
-      if (existingRenamedIdx >= 0) {
-        const prev = state.plans[existingRenamedIdx];
-        incoming.rehearsal = prev.rehearsal || incoming.rehearsal;
-        state.plans[existingRenamedIdx] = incoming;
-      } else {
-        state.plans.unshift(incoming);
-      }
-      state.selectedNodeByPlan[incoming.id] = incoming.rootId;
-      persistAndNotify();
-      return { ok: true, plan: incoming, conflictRenamed, updated: false };
-    },
-
-    canUndo() {
-      return undoStack.length > 0;
-    },
-
-    undo() {
-      if (!undoStack.length) return false;
-      const snap = undoStack.pop();
-      state.plans = snap.plans;
-      state.activePlanId = snap.activePlanId;
-      state.selectedNodeByPlan = snap.selectedNodeByPlan;
-      persistAndNotify();
-      return true;
-    },
+    subscribe,
+    setActivePlan,
+    createPlan,
+    duplicatePlan,
+    deletePlan,
+    resetToSample,
+    updateNode,
+    addChildBranch,
+    deleteBranch,
+    toggleCollapse,
+    setLikelihood,
+    recordRehearsalVisit,
+    resetRehearsalCounts,
+    canUndo,
+    undo,
+    upsertSharedPlan,
+    addPairedDevice,
+    removePairedDevice,
+    setDeviceName,
   };
 }
+
+export const store = createStore();
