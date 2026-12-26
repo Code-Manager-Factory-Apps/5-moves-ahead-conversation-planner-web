@@ -52,6 +52,30 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+function renderBranchHierarchy(plan, nodeId, mainPathIds) {
+  const node = plan.nodes[nodeId];
+  if (!node) return '';
+  const isMe = node.speaker === 'me';
+  const tactic = getTacticSafe(node.tacticId);
+  const children = (node.childIds || []).map((id) => plan.nodes[id]).filter(Boolean);
+  return `
+    <div class="tree-branch-group">
+      <article class="tree-node-card ${isMe ? 'is-me' : 'is-them'} ${mainPathIds.has(node.id) ? 'is-main-path' : ''}" data-child-card="${escapeHtml(node.id)}">
+        <div class="tree-node-meta">
+          <span class="badge">Move ${node.depth} of 5</span>
+          <span class="badge">${isMe ? 'You' : escapeHtml(plan.setup?.counterpart || 'Counterpart')}</span>
+          <span class="badge tactic-tag">${escapeHtml(tactic.name)}</span>
+          <span class="badge risk-${escapeHtml(node.riskLevel)}">${escapeHtml(RISK_LABELS[node.riskLevel] || node.riskLevel)}</span>
+        </div>
+        <h4 class="focus-child-title">${escapeHtml(node.label)}</h4>
+        <p class="tree-node-line">${escapeHtml(node.line)}</p>
+        ${node.reason ? `<p class="tree-node-reason">${escapeHtml(node.reason)}</p>` : ''}
+      </article>
+      ${children.length ? `<div class="tree-children">${children.map((child) => renderBranchHierarchy(plan, child.id, mainPathIds)).join('')}</div>` : ''}
+    </div>
+  `;
+}
+
 function ensureTreeViewStyles(doc) {
   if (!doc || doc.getElementById('tree-view-styles')) return;
   const style = doc.createElement('style');
@@ -206,6 +230,7 @@ function ensureTreeViewStyles(doc) {
       display: flex;
       flex-direction: column;
       gap: 0.45rem;
+      cursor: pointer;
       transition: box-shadow 0.15s ease, border-color 0.15s ease;
     }
     .focus-child-card.is-me {
@@ -511,7 +536,10 @@ export function initTreeView({ rootEl, store, tacticsModal, onPlanMutated, onToa
           }).join('')}
         </nav>
 
-        <article class="focus-active-card ${isMe ? 'is-me' : 'is-them'}">
+        <article
+          class="focus-active-card ${isMe ? 'is-me' : 'is-them'} ${activeNode.id === selectedNodeId ? 'is-selected' : ''}"
+          data-active-card="${escapeHtml(activeNode.id)}"
+        >
           <div class="tree-node-meta">
             <span class="badge">Move ${activeNode.depth} of 5</span>
             <span class="badge speaker-badge ${isMe ? 'speaker-me' : 'speaker-them'}">
@@ -538,8 +566,8 @@ export function initTreeView({ rootEl, store, tacticsModal, onPlanMutated, onToa
           </div>
 
           <h3 class="focus-active-label">${escapeHtml(activeNode.label)}</h3>
-          <p class="focus-active-line">${escapeHtml(activeNode.line)}</p>
-          ${activeNode.reason ? `<p class="focus-active-reason"><strong>Why it works:</strong> ${escapeHtml(activeNode.reason)}</p>` : ''}
+          <p class="focus-active-line tree-node-line">${escapeHtml(activeNode.line)}</p>
+          ${activeNode.reason ? `<p class="focus-active-reason tree-node-reason"><strong>Why it works:</strong> ${escapeHtml(activeNode.reason)}</p>` : ''}
 
           <div class="focus-card-actions">
             ${activeNode.parentId && plan.nodes[activeNode.parentId] ? `
@@ -851,10 +879,33 @@ export function initTreeView({ rootEl, store, tacticsModal, onPlanMutated, onToa
     });
 
     rootEl.querySelectorAll('[data-edit-node]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation();
         selectedNodeId = btn.dataset.editNode;
         render();
         rootEl.querySelector('#editor-label')?.focus();
+      });
+    });
+
+    rootEl.querySelectorAll('[data-active-card]').forEach((card) => {
+      card.addEventListener('click', (event) => {
+        if (event.target.closest('button, a, input, select, textarea')) return;
+        const nodeId = card.dataset.activeCard;
+        if (nodeId && nodeId !== selectedNodeId) {
+          selectedNodeId = nodeId;
+          render();
+        }
+      });
+    });
+
+    rootEl.querySelectorAll('[data-child-card]').forEach((card) => {
+      card.addEventListener('click', (event) => {
+        if (event.target.closest('button, a, input, select, textarea')) return;
+        const nodeId = card.dataset.childCard;
+        if (nodeId) {
+          selectedNodeId = nodeId;
+          render();
+        }
       });
     });
 
@@ -996,6 +1047,11 @@ export function initTreeView({ rootEl, store, tacticsModal, onPlanMutated, onToa
     rootEl.innerHTML = `
       ${renderPlanHeader(plan, stats)}
       ${renderToolbar()}
+      <section class="tree-canvas" aria-label="Complete branching conversation plan">
+        <h2 class="section-title">Complete Branching Plan</h2>
+        <p class="muted">All five move levels and response branches.</p>
+        ${renderBranchHierarchy(plan, plan.rootId, mainPathIds)}
+      </section>
       <div class="tree-layout">
         <div style="min-width:0;">
           ${viewMode === 'focus'

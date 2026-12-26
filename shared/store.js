@@ -43,16 +43,26 @@ function sanitizeText(value, maxLen = 500, fallback = '') {
 }
 
 function createInitialState() {
+  const deviceId = createId('dev');
+  const deviceName = 'This Device';
   const sample = createSamplePlan();
+  sample.ownership = {
+    ownerDeviceId: deviceId,
+    ownerDeviceName: deviceName,
+    source: 'local',
+    sourcePlanId: sample.id,
+    receivedFromPeerId: '',
+  };
   return migrateStore({
     schemaVersion: SCHEMA_VERSION,
-    deviceId: createId('dev'),
-    deviceName: 'This Device',
+    deviceId,
+    deviceName,
     activePlanId: sample.id,
     plans: {
       [sample.id]: sample,
     },
     pairedDevices: [],
+    planPermissions: {},
   });
 }
 
@@ -187,6 +197,14 @@ export function createStore() {
     const now = new Date().toISOString();
     migrated.createdAt = migrated.createdAt || now;
     migrated.updatedAt = now;
+    migrated.sharedFrom = null;
+    migrated.ownership = {
+      ownerDeviceId: state.deviceId,
+      ownerDeviceName: state.deviceName,
+      source: 'local',
+      sourcePlanId: migrated.id,
+      receivedFromPeerId: '',
+    };
 
     state.plans[migrated.id] = migrated;
     state.activePlanId = migrated.id;
@@ -205,6 +223,13 @@ export function createStore() {
     copy.createdAt = now;
     copy.updatedAt = now;
     copy.sharedFrom = null;
+    copy.ownership = {
+      ownerDeviceId: state.deviceId,
+      ownerDeviceName: state.deviceName,
+      source: 'local',
+      sourcePlanId: copy.id,
+      receivedFromPeerId: '',
+    };
     if (copy.setup) {
       const baseTitle = sanitizeText(copy.setup.title, 120, 'Untitled Plan');
       copy.setup.title = `${baseTitle} (Copy)`;
@@ -220,6 +245,9 @@ export function createStore() {
   function deletePlan(planId) {
     if (!planId || !state.plans[planId]) return false;
     delete state.plans[planId];
+    if (state.planPermissions && state.planPermissions[planId]) {
+      delete state.planPermissions[planId];
+    }
     undoStacks.delete(planId);
     ensureValidActivePlanId();
     commit({ type: 'deletePlan', planId });
@@ -228,6 +256,13 @@ export function createStore() {
 
   function resetToSample() {
     const sample = createSamplePlan();
+    sample.ownership = {
+      ownerDeviceId: state.deviceId,
+      ownerDeviceName: state.deviceName,
+      source: 'local',
+      sourcePlanId: sample.id,
+      receivedFromPeerId: '',
+    };
     state.plans[sample.id] = sample;
     state.activePlanId = sample.id;
     undoStacks.delete(sample.id);
@@ -306,7 +341,7 @@ export function createStore() {
       label: sanitizeText(nodeData.label, 120, 'New Branch'),
       line: sanitizeText(nodeData.line, 800, 'State your next move clearly.'),
       reason: sanitizeText(nodeData.reason, 400, 'Keeps the conversation moving forward.'),
-      tacticId: tactic ? tactic.id : 'reframe',
+      tacticId: tactic ? tactic.id : (getTactic('reframe')?.id || 'value-framing'),
       likelihood: LIKELIHOODS.includes(nodeData.likelihood) ? nodeData.likelihood : 'neutral',
       riskLevel: RISK_LEVELS.includes(nodeData.riskLevel) ? nodeData.riskLevel : 'medium',
       collapsed: false,
@@ -417,42 +452,171 @@ export function createStore() {
     return true;
   }
 
+  function isPairedDevice(peerId) {
+    if (!peerId || typeof peerId !== 'string') return false;
+    return state.pairedDevices.some((d) => d.peerId === peerId || d.deviceId === peerId);
+  }
+
+  function getAuthorizedPeersForPlan(planId) {
+    if (!planId || FORBIDDEN_KEYS.has(planId) || !state.plans[planId]) return [];
+    const list = state.planPermissions?.[planId];
+    if (!Array.isArray(list)) return [];
+    return list.filter((pid) => isPairedDevice(pid));
+  }
+
+  function authorizePeerForPlan(planId, peerId) {
+    if (!planId || FORBIDDEN_KEYS.has(planId) || !state.plans[planId]) return false;
+    const cleanPeerId = sanitizeText(peerId, 80);
+    if (!cleanPeerId || FORBIDDEN_KEYS.has(cleanPeerId) || !isPairedDevice(cleanPeerId)) return false;
+
+    if (!state.planPermissions || typeof state.planPermissions !== 'object') {
+      state.planPermissions = {};
+    }
+    const existing = Array.isArray(state.planPermissions[planId]) ? state.planPermissions[planId] : [];
+    if (!existing.includes(cleanPeerId)) {
+      state.planPermissions[planId] = [...existing, cleanPeerId];
+      commit({ type: 'authorizePeerForPlan', planId, peerId: cleanPeerId });
+    }
+    return true;
+  }
+
+  function revokePeerForPlan(planId, peerId) {
+    if (!planId || !state.planPermissions?.[planId]) return false;
+    const before = state.planPermissions[planId].length;
+    state.planPermissions[planId] = state.planPermissions[planId].filter((pid) => pid !== peerId);
+    if (state.planPermissions[planId].length === 0) {
+      delete state.planPermissions[planId];
+    }
+    if ((state.planPermissions[planId]?.length || 0) === before) return false;
+    commit({ type: 'revokePeerForPlan', planId, peerId });
+    return true;
+  }
+
   function upsertSharedPlan(planInput, peerMeta = null) {
-    if (!planInput || typeof planInput !== 'object') return null;
+    if (!planInput || typeof planInput !== 'object') {
+      return { ok: false, error: 'Incoming plan payload is empty or malformed.' };
+    }
+    if (!planInput.nodes || typeof planInput.nodes !== 'object' || Object.keys(planInput.nodes).length === 0) {
+      return { ok: false, error: 'Incoming plan does not contain any conversation moves.' };
+    }
+    if (!planInput.rootId || !planInput.nodes[planInput.rootId]) {
+      return { ok: false, error: 'Incoming plan is missing its opening move.' };
+    }
+
     const normalized = migratePlan(planInput);
     if (!normalized.id || FORBIDDEN_KEYS.has(normalized.id)) {
       normalized.id = createId('plan');
     }
-    if (peerMeta && (peerMeta.deviceName || peerMeta.peerId)) {
-      normalized.sharedFrom = sanitizeText(
-        peerMeta.deviceName || peerMeta.peerId,
-        120,
-        normalized.sharedFrom || 'Peer'
-      );
-    }
-    normalized.updatedAt = new Date().toISOString();
 
+    const senderPeerId = sanitizeText(peerMeta?.peerId || peerMeta?.deviceId || '', 80, '');
+    const senderName = sanitizeText(
+      peerMeta?.deviceName || peerMeta?.peerId || peerMeta?.deviceId || '',
+      120,
+      normalized.sharedFrom || 'Teammate',
+    );
+    const incomingId = normalized.id;
+    const now = new Date().toISOString();
+    let conflictRenamed = false;
+
+    const existing = state.plans[incomingId];
+    if (existing) {
+      const existingIsOwnedLocally = existing.ownership?.source !== 'shared'
+        && (!existing.ownership?.ownerDeviceId || existing.ownership.ownerDeviceId === state.deviceId);
+      const senderAuthorizedForExisting = senderPeerId
+        ? getAuthorizedPeersForPlan(incomingId).includes(senderPeerId)
+        : false;
+      const existingFromSamePeer = existing.ownership?.source === 'shared'
+        && senderPeerId
+        && existing.ownership?.receivedFromPeerId === senderPeerId;
+
+      if (existingIsOwnedLocally && !senderAuthorizedForExisting) {
+        // Protect locally owned plan from overwrite: reuse existing shared copy from same peer or fork a new copy
+        const priorSharedCopy = senderPeerId
+          ? Object.values(state.plans).find((p) => (
+            p.ownership?.source === 'shared'
+            && p.ownership?.receivedFromPeerId === senderPeerId
+            && p.ownership?.sourcePlanId === incomingId
+          ))
+          : null;
+
+        if (priorSharedCopy) {
+          normalized.id = priorSharedCopy.id;
+        } else {
+          normalized.id = createId('plan');
+          conflictRenamed = true;
+          const baseTitle = sanitizeText(normalized.setup?.title, 100, 'Shared Plan');
+          if (!/\(Shared\)$/i.test(baseTitle)) {
+            normalized.setup.title = `${baseTitle} (Shared)`;
+          }
+        }
+        normalized.sharedFrom = senderName;
+        normalized.ownership = {
+          ownerDeviceId: normalized.ownership?.ownerDeviceId || senderPeerId || 'peer',
+          ownerDeviceName: normalized.ownership?.ownerDeviceName || senderName,
+          source: 'shared',
+          sourcePlanId: incomingId,
+          receivedFromPeerId: senderPeerId || 'peer',
+        };
+      } else if (existingFromSamePeer || !existingIsOwnedLocally) {
+        normalized.sharedFrom = senderName;
+        normalized.ownership = {
+          ownerDeviceId: existing.ownership?.ownerDeviceId || senderPeerId || 'peer',
+          ownerDeviceName: existing.ownership?.ownerDeviceName || senderName,
+          source: 'shared',
+          sourcePlanId: existing.ownership?.sourcePlanId || incomingId,
+          receivedFromPeerId: senderPeerId || existing.ownership?.receivedFromPeerId || 'peer',
+        };
+      } else {
+        // Authorized peer syncing an update to a collaboratively shared local plan
+        normalized.sharedFrom = existing.sharedFrom || null;
+        normalized.ownership = { ...existing.ownership };
+      }
+    } else {
+      normalized.sharedFrom = senderName;
+      normalized.ownership = {
+        ownerDeviceId: normalized.ownership?.ownerDeviceId || senderPeerId || 'peer',
+        ownerDeviceName: normalized.ownership?.ownerDeviceName || senderName,
+        source: 'shared',
+        sourcePlanId: incomingId,
+        receivedFromPeerId: senderPeerId || 'peer',
+      };
+    }
+
+    normalized.updatedAt = now;
     state.plans[normalized.id] = normalized;
+
+    if (senderPeerId && isPairedDevice(senderPeerId)) {
+      if (!state.planPermissions || typeof state.planPermissions !== 'object') {
+        state.planPermissions = {};
+      }
+      const allowed = Array.isArray(state.planPermissions[normalized.id])
+        ? state.planPermissions[normalized.id]
+        : [];
+      if (!allowed.includes(senderPeerId)) {
+        state.planPermissions[normalized.id] = [...allowed, senderPeerId];
+      }
+    }
+
     if (peerMeta && peerMeta.setActive) {
       state.activePlanId = normalized.id;
     } else {
       ensureValidActivePlanId();
     }
 
-    if (peerMeta && peerMeta.peerId) {
-      const device = state.pairedDevices.find((d) => d.peerId === peerMeta.peerId);
+    if (senderPeerId) {
+      const device = state.pairedDevices.find((d) => d.peerId === senderPeerId || d.deviceId === senderPeerId);
       if (device) {
         device.lastSyncedAt = normalized.updatedAt;
       }
     }
 
-    commit({ type: 'upsertSharedPlan', planId: normalized.id });
-    return normalized;
+    commit({ type: 'upsertSharedPlan', planId: normalized.id, conflictRenamed });
+    return { ok: true, plan: normalized, conflictRenamed };
   }
 
   function addPairedDevice(deviceInput) {
     if (!deviceInput || typeof deviceInput !== 'object') return null;
-    const peerId = sanitizeText(deviceInput.peerId, 80);
+    const peerId = sanitizeText(deviceInput.peerId || deviceInput.deviceId, 80);
     if (!peerId || FORBIDDEN_KEYS.has(peerId)) return null;
 
     const now = new Date().toISOString();
@@ -462,6 +626,7 @@ export function createStore() {
 
     const record = {
       peerId,
+      deviceId: peerId,
       deviceName: sanitizeText(deviceInput.deviceName, 80, 'Teammate Device'),
       roomCode: sanitizeText(deviceInput.roomCode, 24, ''),
       transport,
@@ -469,7 +634,7 @@ export function createStore() {
       lastSyncedAt: deviceInput.lastSyncedAt || now,
     };
 
-    const existingIdx = state.pairedDevices.findIndex((d) => d.peerId === peerId);
+    const existingIdx = state.pairedDevices.findIndex((d) => d.peerId === peerId || d.deviceId === peerId);
     if (existingIdx >= 0) {
       state.pairedDevices[existingIdx] = {
         ...state.pairedDevices[existingIdx],
@@ -485,7 +650,15 @@ export function createStore() {
 
   function removePairedDevice(peerId) {
     const before = state.pairedDevices.length;
-    state.pairedDevices = state.pairedDevices.filter((d) => d.peerId !== peerId);
+    state.pairedDevices = state.pairedDevices.filter((d) => d.peerId !== peerId && d.deviceId !== peerId);
+    if (state.planPermissions && typeof state.planPermissions === 'object') {
+      for (const planId of Object.keys(state.planPermissions)) {
+        state.planPermissions[planId] = state.planPermissions[planId].filter((pid) => pid !== peerId);
+        if (state.planPermissions[planId].length === 0) {
+          delete state.planPermissions[planId];
+        }
+      }
+    }
     if (state.pairedDevices.length === before) return false;
     commit({ type: 'removePairedDevice', peerId });
     return true;
@@ -516,11 +689,13 @@ export function createStore() {
     resetRehearsalCounts,
     canUndo,
     undo,
+    isPairedDevice,
+    getAuthorizedPeersForPlan,
+    authorizePeerForPlan,
+    revokePeerForPlan,
     upsertSharedPlan,
     addPairedDevice,
     removePairedDevice,
     setDeviceName,
   };
 }
-
-export const store = createStore();

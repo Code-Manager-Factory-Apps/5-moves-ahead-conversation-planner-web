@@ -41,6 +41,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
   if (!rootEl) throw new TypeError('initShareView requires rootEl');
 
   let joinInputDraft = '';
+  let shareConsentChecked = true;
   let webrtcOfferDraft = '';
   let webrtcAnswerDraft = '';
   let webrtcRemoteOfferInput = '';
@@ -53,7 +54,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
 
   function buildPairUrl(roomCode) {
     if (!roomCode) return '';
-    return `${window.location.origin}${window.location.pathname}#pair=${encodeURIComponent(roomCode)}`;
+    return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomCode)}#share`;
   }
 
   function render() {
@@ -63,11 +64,14 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
       roomCode: '',
       role: '',
       transport: 'broadcast',
+      webrtcConnected: false,
       paired: false,
       peerCount: 0,
+      consentedPlanId: null,
       lastEvent: 'Ready to pair',
     };
     const pairedDevices = Array.isArray(state.pairedDevices) ? state.pairedDevices : [];
+    const authorizedPeerIds = activePlan ? store.getAuthorizedPeersForPlan(activePlan.id) : [];
     const pairUrl = buildPairUrl(status.roomCode);
 
     rootEl.innerHTML = `
@@ -76,7 +80,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
           <div class="card-header">
             <div>
               <h2 class="section-title" style="margin:0;">Serverless P2P Share &amp; Sync</h2>
-              <p class="muted">Pair directly with a teammate using a QR code, room code, or invite token — no server or account required.</p>
+              <p class="muted">No account or backend server required. Choose local room sync for tabs on this browser, direct WebRTC for live sync across two separate devices, or an invite token for a one-way snapshot transfer.</p>
             </div>
             <span class="badge">${escapeHtml(status.lastEvent || 'Ready')}</span>
           </div>
@@ -102,16 +106,24 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
             <div class="card-header">
               <div>
                 <h3 class="section-title" style="margin:0;">1. Host a Room</h3>
-                <p class="muted">Share your active plan and rehearse together in real time.</p>
+                <p class="muted">Live plan sync &amp; joint rehearsal across tabs on this browser. For two separate devices, use Direct WebRTC below.</p>
               </div>
             </div>
             <div class="card-body" style="display:flex; flex-direction:column; gap:0.9rem;">
               ${activePlan ? `
                 <div class="consent-box">
                   <strong style="display:block; font-size:0.92rem;">Active Plan: ${escapeHtml(activePlan.setup?.title || 'Untitled Plan')}</strong>
-                  <span class="muted" style="font-size:0.82rem;">
-                    ${activePlan.sharedFrom ? `Shared from ${escapeHtml(activePlan.sharedFrom)}` : 'Private on this device until you host or send.'}
+                  <span class="muted" style="font-size:0.82rem; display:block; margin-top:0.2rem;">
+                    ${activePlan.sharedFrom
+                      ? `Shared copy from ${escapeHtml(activePlan.sharedFrom)} · `
+                      : ''}${authorizedPeerIds.length > 0
+                      ? `Shared with ${authorizedPeerIds.length} authorized peer${authorizedPeerIds.length === 1 ? '' : 's'}.`
+                      : 'Private on this device until you explicitly authorize sharing.'}
                   </span>
+                  <label class="consent-checkbox-label" style="margin-top:0.6rem;">
+                    <input id="share-consent-checkbox" type="checkbox" ${shareConsentChecked ? 'checked' : ''}>
+                    <span>Allow teammates who join this room to receive and sync <strong>${escapeHtml(activePlan.setup?.title || 'this plan')}</strong> (other plans stay private).</span>
+                  </label>
                 </div>
               ` : '<p class="muted">Create a plan in Setup first to share it.</p>'}
 
@@ -121,13 +133,13 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
                     ${renderQrSvg(pairUrl, { size: 156 })}
                   </div>
                   <div style="display:flex; flex-direction:column; gap:0.55rem; flex:1; min-width:175px;">
-                    <span class="field-label">Room Code</span>
+                    <span class="field-label">Room Code (Same-Browser Tabs)</span>
                     <div class="room-code-display" id="active-room-code" data-room-code="${escapeHtml(status.roomCode)}">
                       <span>${escapeHtml(status.roomCode)}</span>
                     </div>
                     <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
                       <button type="button" class="btn btn-secondary btn-sm" id="copy-room-code-btn">Copy Code</button>
-                      <button type="button" class="btn btn-secondary btn-sm" id="copy-pair-link-btn">Copy Pair Link</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="copy-pair-link-btn">Copy Room Link</button>
                       <button type="button" class="btn btn-ghost btn-sm" id="close-room-btn">Close Room</button>
                     </div>
                   </div>
@@ -141,17 +153,17 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
               ${activePlan ? `
                 <div style="display:flex; gap:0.5rem; flex-wrap:wrap; border-top:1px solid var(--bg-subtle); padding-top:0.75rem;">
                   <button type="button" class="btn btn-secondary btn-sm" id="copy-invite-token-btn">
-                    Generate &amp; Copy Invite Token
+                    Copy Snapshot Invite Token
                   </button>
-                  ${status.roomCode ? `
+                  ${status.roomCode || status.webrtcConnected ? `
                     <button type="button" class="btn btn-primary btn-sm" id="broadcast-plan-btn">
-                      Send Active Plan
+                      Share &amp; Send Active Plan
                     </button>
                   ` : ''}
                 </div>
                 ${inviteTokenDraft ? `
                   <div class="field">
-                    <label class="field-label" for="invite-token-output">Offline Invite Token (includes plan)</label>
+                    <label class="field-label" for="invite-token-output">Cross-Device Snapshot Token (one-way plan transfer, not live rehearsal)</label>
                     <textarea id="invite-token-output" class="textarea" rows="2" readonly>${escapeHtml(inviteTokenDraft)}</textarea>
                   </div>
                 ` : ''}
@@ -163,8 +175,8 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
           <div class="card">
             <div class="card-header">
               <div>
-                <h3 class="section-title" style="margin:0;">2. Join a Room</h3>
-                <p class="muted">Enter a teammate's room code, #pair= link, or 5MA1: invite token.</p>
+                <h3 class="section-title" style="margin:0;">2. Join a Room or Import Snapshot</h3>
+                <p class="muted">Enter a room code (same browser) or paste a 5MA1: snapshot invite token from another device. Local plans are never overwritten on ID collision.</p>
               </div>
             </div>
             <div class="card-body" style="display:flex; flex-direction:column; gap:0.85rem;">
@@ -191,7 +203,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
                 <div class="consent-box">
                   <strong>Joined room ${escapeHtml(status.roomCode)}</strong>
                   <p class="muted" style="margin:0.25rem 0 0; font-size:0.82rem;">
-                    Connected via ${escapeHtml(status.transport)}. Waiting for host updates or syncing live.
+                    Connected via ${escapeHtml(status.transport)}. Authorized plans and live rehearsal steps sync automatically.
                   </p>
                 </div>
               ` : ''}
@@ -199,21 +211,22 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
           </div>
         </div>
 
-        <!-- Optional WebRTC Manual Drawer -->
-        <details class="card" ${webrtcOfferDraft || webrtcAnswerDraft ? 'open' : ''}>
+        <!-- Cross-Device Direct WebRTC Live Sync -->
+        <details class="card" ${webrtcOfferDraft || webrtcAnswerDraft || status.webrtcConnected ? 'open' : ''}>
           <summary class="card-header" style="cursor:pointer;">
             <div>
-              <h3 class="section-title" style="margin:0;">Optional: Manual WebRTC Pairing (Cross-Device)</h3>
-              <p class="muted" style="margin:0.2rem 0 0;">Exchange a copy-paste offer &amp; answer to connect two separate browsers/devices directly.</p>
+              <h3 class="section-title" style="margin:0;">Cross-Device Live Sync &amp; Joint Rehearsal (Direct WebRTC)</h3>
+              <p class="muted" style="margin:0.2rem 0 0;">Connect two independent devices/browsers directly with no server. Exchange the offer &amp; answer once to sync edits and rehearse live together.</p>
             </div>
+            ${status.webrtcConnected ? '<span class="badge speaker-badge speaker-me">WebRTC Connected</span>' : ''}
           </summary>
           <div class="card-body two-col-grid">
             <div class="form-grid">
-              <strong style="font-size:0.9rem;">Host: Create Offer &amp; Apply Answer</strong>
+              <strong style="font-size:0.9rem;">Host Device: Create Offer &amp; Apply Answer</strong>
               <button type="button" class="btn btn-secondary btn-sm" id="webrtc-create-offer-btn">Create WebRTC Offer</button>
               ${webrtcOfferDraft ? `
                 <div class="field">
-                  <label class="field-label" for="webrtc-offer-out">Offer (copy to partner)</label>
+                  <label class="field-label" for="webrtc-offer-out">Offer (copy to partner device)</label>
                   <textarea id="webrtc-offer-out" class="textarea" rows="3" readonly>${escapeHtml(webrtcOfferDraft)}</textarea>
                   <button type="button" class="btn btn-ghost btn-sm" id="copy-webrtc-offer-btn">Copy Offer</button>
                 </div>
@@ -226,7 +239,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
             </div>
 
             <div class="form-grid">
-              <strong style="font-size:0.9rem;">Guest: Accept Offer &amp; Send Answer</strong>
+              <strong style="font-size:0.9rem;">Guest Device: Accept Offer &amp; Return Answer</strong>
               <div class="field">
                 <label class="field-label" for="webrtc-offer-in">Paste Host's Offer</label>
                 <textarea id="webrtc-offer-in" class="textarea" rows="2" placeholder="Paste JSON offer...">${escapeHtml(webrtcRemoteOfferInput)}</textarea>
@@ -234,7 +247,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
               <button type="button" class="btn btn-secondary btn-sm" id="webrtc-accept-offer-btn">Accept Offer &amp; Generate Answer</button>
               ${webrtcAnswerDraft ? `
                 <div class="field">
-                  <label class="field-label" for="webrtc-answer-out">Answer (copy back to host)</label>
+                  <label class="field-label" for="webrtc-answer-out">Answer (copy back to host device)</label>
                   <textarea id="webrtc-answer-out" class="textarea" rows="3" readonly>${escapeHtml(webrtcAnswerDraft)}</textarea>
                   <button type="button" class="btn btn-ghost btn-sm" id="copy-webrtc-answer-btn">Copy Answer</button>
                 </div>
@@ -248,29 +261,43 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
           <div class="card-header">
             <div>
               <h3 class="section-title" style="margin:0;">Paired Devices (${pairedDevices.length})</h3>
-              <p class="muted">Devices currently paired with this planner. Unpair at any time to stop syncing.</p>
+              <p class="muted">Control which paired devices can access the active plan, or unpair to stop syncing immediately.</p>
             </div>
           </div>
           <div class="card-body">
             ${pairedDevices.length === 0 ? `
-              <p class="muted">No devices paired yet. Host or join a room above to pair.</p>
+              <p class="muted">No devices paired yet. Host/join a local room or complete a direct WebRTC pairing above.</p>
             ` : `
               <div class="paired-devices-list">
-                ${pairedDevices.map((device) => `
-                  <div class="device-row" data-peer-row="${escapeHtml(device.peerId)}">
-                    <div>
-                      <strong style="display:block;">${escapeHtml(device.deviceName || 'Teammate Device')}</strong>
-                      <span class="muted" style="font-size:0.8rem;">
-                        Room: ${escapeHtml(device.roomCode || '—')} · Transport: ${escapeHtml(device.transport || 'broadcast')}
-                      </span>
+                ${pairedDevices.map((device) => {
+                  const hasAccess = activePlan ? authorizedPeerIds.includes(device.peerId) : false;
+                  return `
+                    <div class="device-row" data-peer-row="${escapeHtml(device.peerId)}">
+                      <div>
+                        <strong style="display:block;">${escapeHtml(device.deviceName || 'Teammate Device')}</strong>
+                        <span class="muted" style="font-size:0.8rem;">
+                          Room: ${escapeHtml(device.roomCode || 'Direct')} · Transport: ${escapeHtml(device.transport || 'broadcast')}
+                          ${activePlan ? ` · Active plan: ${hasAccess ? 'Authorized' : 'Private'}` : ''}
+                        </span>
+                      </div>
+                      <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+                        ${activePlan ? `
+                          <button
+                            type="button"
+                            class="btn ${hasAccess ? 'btn-secondary' : 'btn-primary'} btn-sm"
+                            data-toggle-plan-access="${escapeHtml(device.peerId)}"
+                            data-has-access="${hasAccess ? 'true' : 'false'}"
+                          >${hasAccess ? 'Revoke Plan' : 'Share Active Plan'}</button>
+                        ` : ''}
+                        <button
+                          type="button"
+                          class="btn btn-danger btn-sm"
+                          data-unpair-peer="${escapeHtml(device.peerId)}"
+                        >Unpair</button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      class="btn btn-danger btn-sm"
-                      data-unpair-peer="${escapeHtml(device.peerId)}"
-                    >Unpair</button>
-                  </div>
-                `).join('')}
+                  `;
+                }).join('')}
               </div>
             `}
           </div>
@@ -289,10 +316,25 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
       render();
     });
 
+    rootEl.querySelector('#share-consent-checkbox')?.addEventListener('change', (event) => {
+      shareConsentChecked = Boolean(event.target.checked);
+      const activePlan = store.getActivePlan();
+      if (status.roomCode && status.role === 'host') {
+        p2p.setConsentedPlanId?.(shareConsentChecked && activePlan ? activePlan.id : null);
+      }
+    });
+
     rootEl.querySelector('#host-room-btn')?.addEventListener('click', () => {
       try {
-        const code = p2p.hostRoom();
-        onToast?.(`Hosting room ${code}.`, 'success');
+        const activePlan = store.getActivePlan();
+        const sharedPlanId = shareConsentChecked && activePlan ? activePlan.id : null;
+        const code = p2p.hostRoom({ sharedPlanId });
+        onToast?.(
+          sharedPlanId
+            ? `Hosting room ${code} with consent to share “${activePlan.setup?.title || 'active plan'}”.`
+            : `Hosting room ${code} (no plan auto-shared until you grant access).`,
+          'success',
+        );
         render();
       } catch (err) {
         onToast?.(err?.message || 'Could not host room.', 'error');
@@ -313,7 +355,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
     rootEl.querySelector('#copy-pair-link-btn')?.addEventListener('click', async () => {
       const url = buildPairUrl(status.roomCode);
       const ok = await copyText(url);
-      onToast?.(ok ? 'Copied #pair= link.' : 'Could not copy link.', ok ? 'success' : 'error');
+      onToast?.(ok ? 'Copied room link.' : 'Could not copy link.', ok ? 'success' : 'error');
     });
 
     rootEl.querySelector('#copy-invite-token-btn')?.addEventListener('click', async () => {
@@ -321,7 +363,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
         const plan = store.getActivePlan();
         inviteTokenDraft = p2p.encodeInviteToken(plan);
         const ok = await copyText(inviteTokenDraft);
-        onToast?.(ok ? 'Invite token copied.' : 'Invite token generated below.', 'success');
+        onToast?.(ok ? 'Snapshot invite token copied.' : 'Snapshot invite token generated below.', 'success');
         render();
       } catch (err) {
         onToast?.(err?.message || 'Could not generate invite token.', 'error');
@@ -331,8 +373,19 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
     rootEl.querySelector('#broadcast-plan-btn')?.addEventListener('click', () => {
       const plan = store.getActivePlan();
       if (!plan) return;
+      const connected = p2p.getConnectedPeers ? p2p.getConnectedPeers() : [];
+      for (const peer of connected) {
+        store.authorizePeerForPlan(plan.id, peer.peerId);
+      }
+      if (status.roomCode && status.role === 'host') {
+        p2p.setConsentedPlanId?.(plan.id);
+      }
       const sent = p2p.broadcastPlanUpdate(plan);
-      onToast?.(sent ? 'Active plan sent to room.' : 'No active room connection.', sent ? 'success' : 'info');
+      onToast?.(
+        sent ? `Shared “${plan.setup?.title || 'active plan'}” with connected peers.` : 'No connected peers yet — they will receive it once paired.',
+        sent ? 'success' : 'info',
+      );
+      render();
     });
 
     const joinInput = rootEl.querySelector('#join-room-input');
@@ -349,15 +402,19 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
         return;
       }
       try {
-        const parsedInput = raw.includes('#pair=')
-          ? normalizeRoomCode(raw.split('#pair=')[1])
-          : raw;
+        let parsedInput = raw;
+        if (raw.includes('#pair=')) {
+          parsedInput = normalizeRoomCode(raw.split('#pair=')[1]);
+        } else if (/[?&]room=/.test(raw)) {
+          const url = new URL(raw);
+          parsedInput = normalizeRoomCode(url.searchParams.get('room'));
+        }
         const result = p2p.joinRoom(parsedInput);
         if (result?.planReceived) {
-          onToast?.(`Joined room ${result.roomCode} and imported plan.`, 'success');
+          onToast?.(`Imported snapshot from room ${result.roomCode}.`, 'success');
           onNavigateTree?.();
         } else {
-          onToast?.(`Joined room ${result.roomCode}. Waiting for host plan…`, 'info');
+          onToast?.(`Joined room ${result.roomCode}. Waiting for host to share an authorized plan…`, 'info');
           render();
         }
       } catch (err) {
@@ -371,8 +428,10 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
 
     rootEl.querySelector('#webrtc-create-offer-btn')?.addEventListener('click', async () => {
       try {
-        webrtcOfferDraft = await p2p.createWebRtcOffer();
-        onToast?.('WebRTC offer created.', 'success');
+        const activePlan = store.getActivePlan();
+        const sharedPlanId = shareConsentChecked && activePlan ? activePlan.id : null;
+        webrtcOfferDraft = await p2p.createWebRtcOffer({ sharedPlanId });
+        onToast?.('WebRTC offer created. Copy and send to your partner device.', 'success');
         render();
       } catch (err) {
         onToast?.(err?.message || 'WebRTC offer failed.', 'error');
@@ -397,7 +456,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
         const offer = rootEl.querySelector('#webrtc-offer-in')?.value?.trim() || webrtcRemoteOfferInput;
         webrtcRemoteOfferInput = offer;
         webrtcAnswerDraft = await p2p.acceptWebRtcOffer(offer);
-        onToast?.('WebRTC answer generated. Copy it back to the host.', 'success');
+        onToast?.('WebRTC answer generated. Copy it back to the host device.', 'success');
         render();
       } catch (err) {
         onToast?.(err?.message || 'Could not accept WebRTC offer.', 'error');
@@ -414,11 +473,29 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
         const answer = rootEl.querySelector('#webrtc-answer-in')?.value?.trim() || webrtcRemoteAnswerInput;
         webrtcRemoteAnswerInput = answer;
         await p2p.completeWebRtcAnswer(answer);
-        onToast?.('WebRTC connection completed.', 'success');
+        onToast?.('WebRTC answer applied. Waiting for direct channel to open…', 'success');
         render();
       } catch (err) {
         onToast?.(err?.message || 'Could not complete WebRTC connection.', 'error');
       }
+    });
+
+    rootEl.querySelectorAll('[data-toggle-plan-access]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const peerId = btn.dataset.togglePlanAccess;
+        const hasAccess = btn.dataset.hasAccess === 'true';
+        const plan = store.getActivePlan();
+        if (!plan || !peerId) return;
+        if (hasAccess) {
+          store.revokePeerForPlan(plan.id, peerId);
+          onToast?.('Revoked peer access to active plan.', 'info');
+        } else {
+          store.authorizePeerForPlan(plan.id, peerId);
+          p2p.sendPlanToPeer(plan, peerId);
+          onToast?.(`Shared “${plan.setup?.title || 'active plan'}” with peer.`, 'success');
+        }
+        render();
+      });
     });
 
     rootEl.querySelectorAll('[data-unpair-peer]').forEach((btn) => {
@@ -426,7 +503,7 @@ export function initShareView({ rootEl, store, p2p, onNavigateTree, onToast }) {
         const peerId = btn.dataset.unpairPeer;
         p2p.unpairPeer(peerId);
         store.removePairedDevice(peerId);
-        onToast?.('Device unpaired.', 'info');
+        onToast?.('Device unpaired and plan permissions revoked.', 'info');
         render();
       });
     });

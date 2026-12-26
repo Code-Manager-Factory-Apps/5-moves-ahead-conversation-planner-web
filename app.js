@@ -83,20 +83,23 @@ function startApp() {
     },
     onPeerPaired: (peer, meta) => {
       if (!peer) return;
+      const peerId = peer.peerId || peer.deviceId;
       store.addPairedDevice(peer);
-      if (meta?.autoSharePlanId) {
-        store.authorizePeerForPlan(meta.autoSharePlanId, peer.deviceId);
+      if (meta?.autoSharePlanId && peerId) {
+        store.authorizePeerForPlan(meta.autoSharePlanId, peerId);
       }
       showToast(`${peer.deviceName || 'A device'} paired.`, 'success');
     },
     onPeerUnpaired: (peerId, meta) => {
       if (peerId) store.removePairedDevice(peerId);
       if (meta?.remoteInitiated) {
-        showToast(`${meta.peerName || 'Partner device'} unpaired. Sync stopped.`, 'info');
+        showToast(`${meta.peerName || meta.deviceName || 'Partner device'} unpaired. Sync stopped.`, 'info');
       }
     },
-    onRehearsalSync: (step) => {
-      window.dispatchEvent(new CustomEvent('planner:remote-rehearsal', { detail: step }));
+    onRehearsalSync: (step, sender) => {
+      window.dispatchEvent(new CustomEvent('planner:remote-rehearsal', {
+        detail: { ...(step || {}), peerName: step?.peerName || sender?.deviceName || 'Teammate' },
+      }));
     },
     onStatusChange: (status) => {
       window.dispatchEvent(new CustomEvent('planner:share-status', { detail: status }));
@@ -204,8 +207,26 @@ function startApp() {
   store.subscribe(() => renderVisible());
 
   const params = new URLSearchParams(window.location.search);
-  const requestedView = params.get('room') ? 'share' : window.location.hash.slice(1);
+  const hashRaw = window.location.hash.slice(1);
+  const hashPair = hashRaw.startsWith('pair=') ? decodeURIComponent(hashRaw.slice(5)).trim() : '';
+  const roomParam = params.get('room') || params.get('invite') || hashPair;
+  const requestedView = roomParam ? 'share' : hashRaw;
   navigate(viewElements[requestedView] ? requestedView : (viewElements.setup ? 'setup' : Object.keys(viewElements)[0]));
+
+  if (roomParam) {
+    try {
+      const result = p2p.joinRoom(roomParam);
+      showToast(
+        result?.planReceived
+          ? `Imported shared plan from room ${result.roomCode}.`
+          : `Joined room ${result.roomCode}.`,
+        'success',
+      );
+      if (result?.planReceived) navigate('tree');
+    } catch (err) {
+      showToast(err?.message || 'Could not join room from link.', 'error');
+    }
+  }
 
   window.addEventListener('beforeunload', () => p2p.destroy(), { once: true });
 }

@@ -231,7 +231,10 @@ function buildQrMatrix(text) {
   return matrix;
 }
 
-export function renderQrSvg(text, sizePx = 156) {
+export function renderQrSvg(text, sizeOrOpts = 156) {
+  const sizePx = typeof sizeOrOpts === 'object' && sizeOrOpts !== null
+    ? (Number(sizeOrOpts.size) || 156)
+    : (Number(sizeOrOpts) || 156);
   const safeText = String(text || '5MOVES');
   const matrix = buildQrMatrix(safeText);
   const quiet = 3;

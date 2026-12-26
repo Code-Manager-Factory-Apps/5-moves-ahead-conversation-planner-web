@@ -50,9 +50,11 @@ function classifyObjection(objectionText) {
 }
 
 function safeTacticId(preferredId, fallbackId = 'reframe') {
-  if (VALID_TACTIC_IDS.has(preferredId)) return preferredId;
-  if (VALID_TACTIC_IDS.has(fallbackId)) return fallbackId;
-  return TACTICS[0]?.id || 'anchor';
+  const preferred = getTactic(preferredId);
+  if (preferred) return preferred.id;
+  const fallback = getTactic(fallbackId);
+  if (fallback) return fallback.id;
+  return TACTICS[0]?.id || 'tactical-empathy';
 }
 
 function tonePrefix(tone, counterpart) {
@@ -361,7 +363,10 @@ function buildClosingMoves(setup, objection, followUpIndex) {
 
 function buildFinalOutcomes(setup, closingMove) {
   const goalShort = lowercaseFirst(truncatePhrase(setup.goal, 60));
-  const isBoundary = closingMove.tacticId === 'walk_away' || closingMove.tacticId === 'take_away';
+  const isBoundary = closingMove.tacticId === 'graceful-boundary'
+    || closingMove.tacticId === 'loss-aversion-pivot'
+    || closingMove.tacticId === 'walk_away'
+    || closingMove.tacticId === 'take_away';
 
   if (isBoundary) {
     return [
@@ -505,7 +510,7 @@ export function generateSuggestedChildNode(plan, parentNode, tacticId) {
     };
   }
 
-  const stem = cleanText(tactic.exampleStem, '');
+  const stem = cleanText(tactic.exampleStem || tactic.exampleLine, '');
   const stemPart = stem ? ` ${stem}` : '';
 
   return {
@@ -514,7 +519,7 @@ export function generateSuggestedChildNode(plan, parentNode, tacticId) {
     speaker: 'me',
     label: `${tactic.name}: ${truncatePhrase(setup.goal, 32)}`,
     line: `${bridge} to move toward ${goalShort} after "${parentSnippet}",${stemPart || ' let us align on concrete next steps.'}`.replace(/\s+/g, ' ').trim(),
-    reason: tactic.shortDesc || `Applies ${tactic.name} to advance toward your goal.`,
+    reason: tactic.shortDesc || tactic.summary || `Applies ${tactic.name} to advance toward your goal.`,
     tacticId: tactic.id,
     likelihood: 'neutral',
     riskLevel: 'low',

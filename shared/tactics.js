@@ -111,10 +111,35 @@ export const TACTICS = [
 
 const TACTIC_MAP = new Map(TACTICS.map((t) => [t.id, t]));
 
-export function getTacticById(id) {
-  return TACTIC_MAP.get(id) || TACTICS[0];
+const TACTIC_ALIASES = {
+  reframe: 'value-framing',
+  anchor: 'anchor-range',
+  mutual_criteria: 'shared-criteria',
+  mirror_label: 'labeling',
+  calibrated_question: 'calibrated-question',
+  acknowledge_pivot: 'tactical-empathy',
+  conditional_trade: 'trade-off',
+  small_concession: 'pilot-step',
+  evidence: 'shared-criteria',
+  take_away: 'loss-aversion-pivot',
+  trial_close: 'summary-verify',
+  walk_away: 'graceful-boundary',
+};
+
+export function getTactic(id) {
+  if (!id || typeof id !== 'string') return null;
+  const direct = TACTIC_MAP.get(id);
+  if (direct) return direct;
+  const aliasId = TACTIC_ALIASES[id];
+  return aliasId ? (TACTIC_MAP.get(aliasId) || null) : null;
 }
 
+export function getTacticById(id) {
+  return getTactic(id) || TACTICS[0];
+}
+
+export const TACTIC_CATEGORIES = [...new Set(TACTICS.map((t) => t.category))];
+
 export function getTacticCategories() {
-  return [...new Set(TACTICS.map((t) => t.category))];
+  return [...TACTIC_CATEGORIES];
 }

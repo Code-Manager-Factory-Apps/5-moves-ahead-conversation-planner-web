@@ -374,6 +374,7 @@ export function renderTreeMap(container, plan, state = {}, callbacks = {}) {
 
     const classes = [
       'tree-map-node',
+      'tree-node-card',
       isMe ? 'is-me' : 'is-them',
       isMain ? 'is-main-path' : '',
       isSelected ? 'is-selected' : '',

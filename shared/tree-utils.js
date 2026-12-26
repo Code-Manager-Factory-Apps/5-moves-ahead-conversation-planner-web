@@ -1,5 +1,6 @@
 export const LIKELIHOOD_WEIGHT = {
   likely: 3,
+  neutral: 2,
   possible: 2,
   unlikely: 1,
 };
@@ -12,6 +13,7 @@ export const RISK_WEIGHT = {
 
 export const LIKELIHOOD_LABELS = {
   likely: 'Likely',
+  neutral: 'Neutral',
   possible: 'Possible',
   unlikely: 'Unlikely',
 };
@@ -36,10 +38,20 @@ export function getNode(plan, nodeId) {
   return plan.nodes[nodeId] || null;
 }
 
+function getChildIds(node) {
+  if (!node) return [];
+  if (Array.isArray(node.childIds)) return node.childIds;
+  if (Array.isArray(node.children)) return node.children;
+  return [];
+}
+
+function getRiskLevel(node) {
+  return node?.riskLevel || node?.risk || 'medium';
+}
+
 export function getChildren(plan, nodeId) {
   const node = getNode(plan, nodeId);
-  if (!node || !Array.isArray(node.children)) return [];
-  return node.children.map((id) => plan.nodes[id]).filter(Boolean);
+  return getChildIds(node).map((id) => plan.nodes[id]).filter(Boolean);
 }
 
 export function getNodePath(plan, nodeId) {
@@ -64,7 +76,7 @@ export function getAllNodes(plan) {
     if (!node) return;
     visited.add(id);
     result.push(node);
-    for (const childId of node.children || []) {
+    for (const childId of getChildIds(node)) {
       walk(childId);
     }
   }
@@ -74,12 +86,14 @@ export function getAllNodes(plan) {
 
 export function getLeafIds(plan) {
   return getAllNodes(plan)
-    .filter((n) => !n.children || n.children.length === 0)
+    .filter((n) => getChildIds(n).filter((cid) => Boolean(plan.nodes[cid])).length === 0)
     .map((n) => n.id);
 }
 
 export function getObjectionNodes(plan) {
-  return getAllNodes(plan).filter((n) => n.speaker === 'them');
+  return getAllNodes(plan).filter(
+    (n) => n.speaker === 'them' && getChildIds(n).some((cid) => Boolean(plan.nodes[cid])),
+  );
 }
 
 export function countDescendants(plan, nodeId) {
@@ -88,7 +102,7 @@ export function countDescendants(plan, nodeId) {
   let count = 0;
   const seen = new Set([nodeId]);
   function walk(cur) {
-    for (const childId of cur.children || []) {
+    for (const childId of getChildIds(cur)) {
       if (seen.has(childId)) continue;
       seen.add(childId);
       const child = plan.nodes[childId];
@@ -111,14 +125,14 @@ export function getMaxDepth(plan) {
 
 export function scoreNodePriority(node) {
   const lw = LIKELIHOOD_WEIGHT[node?.likelihood] || 2;
-  const rw = RISK_WEIGHT[node?.risk] || 2;
+  const rw = RISK_WEIGHT[getRiskLevel(node)] || 2;
   return lw * 3 + rw * 2;
 }
 
 export function scoreObjectionRisk(node) {
   const lw = LIKELIHOOD_WEIGHT[node?.likelihood] || 2;
-  const rw = RISK_WEIGHT[node?.risk] || 2;
-  const depthBonus = node?.depth === 2 ? 1.15 : 1;
+  const rw = RISK_WEIGHT[getRiskLevel(node)] || 2;
+  const depthBonus = node?.depth === 1 || node?.depth === 2 ? 1.15 : 1;
   return Math.round(lw * rw * 10 * depthBonus);
 }
 
@@ -151,7 +165,7 @@ export function getTopObjectionBranches(plan, limit = 4) {
     const bestResponse = responses[0] || null;
     let closingMove = null;
     if (bestResponse) {
-      if (bestResponse.depth >= 5 || !bestResponse.children?.length) {
+      if (bestResponse.depth >= 5 || !getChildIds(bestResponse).length) {
         closingMove = bestResponse;
       } else {
         const followUps = getChildren(plan, bestResponse.id).sort(
@@ -184,14 +198,20 @@ export function computeRehearsalStats(plan) {
   const rehearsal = plan?.rehearsal || { visitedNodeIds: [], completedLeafIds: [], sessions: 0 };
 
   const visitedSet = new Set(rehearsal.visitedNodeIds || []);
+  for (const node of allNodes) {
+    if ((Number(node.rehearsedCount) || 0) > 0) visitedSet.add(node.id);
+  }
   const completedLeafSet = new Set(
     (rehearsal.completedLeafIds || []).filter((id) => leafIds.includes(id)),
   );
+  for (const id of leafIds) {
+    if (visitedSet.has(id)) completedLeafSet.add(id);
+  }
 
   // An objection is considered "answered" if the user reached at least one of its 'me' child responses
   const answeredObjectionIds = new Set();
   for (const obj of objections) {
-    const childIds = obj.children || [];
+    const childIds = getChildIds(obj);
     const answered = childIds.some((cid) => visitedSet.has(cid));
     if (answered) answeredObjectionIds.add(obj.id);
   }
