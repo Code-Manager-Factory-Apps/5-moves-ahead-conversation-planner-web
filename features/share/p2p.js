@@ -1,322 +1,227 @@
-const CHANNEL_NAME = '5moves-p2p-v1';
-const RELAY_STORAGE_KEY = '5moves:p2p-relay:v1';
-const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const TOKEN_PREFIX = '5MA1:';
+const STORAGE_SIGNAL_KEY = 'five_moves_ahead_p2p_signal_v1';
+const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-function generateRoomCode() {
-  let code = '';
-  for (let i = 0; i < 6; i += 1) {
-    code += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
-  }
-  return code;
+export function normalizeRoomCode(value) {
+  return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
 }
 
-export function normalizeRoomCode(input) {
-  return String(input ?? '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, 8);
+function randomRoomCode() {
+  const bytes = new Uint8Array(6);
+  if (globalThis.crypto?.getRandomValues) crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return [...bytes].map((byte) => ROOM_CHARS[byte % ROOM_CHARS.length]).join('');
 }
 
-/**
- * Server-free Peer-to-Peer pairing, plan transfer, rehearsal sync, and reciprocal unpair manager.
- * Uses BroadcastChannel + localStorage event relay fallback, with explicit authorization checks.
- */
+function encodeBase64Url(value) {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  let binary = '';
+  bytes.forEach((byte) => { binary += String.fromCharCode(byte); });
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function decodeBase64Url(value) {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4);
+  const binary = atob(padded);
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
 export function createP2PManager({
-  deviceId,
-  deviceName,
-  getDeviceName,
-  getActivePlan,
-  isPaired,
-  getAuthorizedPeers,
-  onPlanReceived,
-  onPeerPaired,
-  onPeerUnpaired,
-  onRehearsalSync,
-  onStatusChange,
-}) {
-  let activeRoomCode = null;
-  let roomRole = null; // 'host' | 'guest' | null
-  let autoSharePlanIdOnPair = null;
-  let lastEvent = 'Offline — not connected to any room.';
-  const seenMessageIds = new Set();
+  deviceId, deviceName, getActivePlan, onPlanReceived, onPeerPaired,
+  onPeerUnpaired, onRehearsalSync, onStatusChange,
+} = {}) {
+  const ownId = String(deviceId || `device-${Math.random().toString(36).slice(2, 10)}`);
+  let ownName = String(deviceName || 'Teammate');
+  let roomCode = '';
+  let role = '';
+  let transport = 'broadcast';
+  let channel = null;
+  let peer = null;
+  let connection = null;
+  let dataChannel = null;
+  let lastEvent = 'Ready to pair';
+  let destroyed = false;
+  const peers = new Map();
+  const blockedPeers = new Set();
+  const listeners = new Set();
 
-  let bc = null;
-  if (typeof window.BroadcastChannel === 'function') {
+  function status() { return { roomCode, role, transport, paired: peers.size > 0, peerCount: peers.size, lastEvent }; }
+  function setStatus(message) {
+    lastEvent = message;
+    onStatusChange?.(status());
+    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('planner:share-status', { detail: status() }));
+  }
+  function sendRaw(message) {
+    if (dataChannel?.readyState === 'open') {
+      try { dataChannel.send(JSON.stringify(message)); return true; } catch { /* use room transport */ }
+    }
+    if (!roomCode) return false;
+    const packet = { ...message, roomCode, from: ownId, fromName: ownName, sentAt: Date.now() };
+    try { channel?.postMessage(packet); } catch { /* BroadcastChannel unavailable */ }
+    try { localStorage.setItem(STORAGE_SIGNAL_KEY, JSON.stringify({ ...packet, nonce: `${Date.now()}-${Math.random()}` })); } catch { /* storage disabled */ }
+    return Boolean(channel || typeof localStorage !== 'undefined');
+  }
+  function markPaired(remote, via = transport) {
+    if (!remote?.peerId || remote.peerId === ownId || peers.has(remote.peerId)) return;
+    const record = { peerId: remote.peerId, deviceName: remote.deviceName || 'Teammate', roomCode, transport: via, pairedAt: new Date().toISOString(), lastSyncedAt: new Date().toISOString() };
+    peers.set(record.peerId, record);
+    onPeerPaired?.(record);
+    setStatus(`Paired with ${record.deviceName}`);
+  }
+  function onMessage(message) {
+    if (!message || message.from === ownId || blockedPeers.has(message.from) || (message.roomCode && roomCode && message.roomCode !== roomCode)) return;
+    if (message.type === 'hello') {
+      markPaired({ peerId: message.from, deviceName: message.fromName });
+      sendRaw({ type: 'hello-ack', target: message.from });
+      const plan = getActivePlan?.();
+      if (plan) sendRaw({ type: 'plan', target: message.from, plan });
+    } else if (message.type === 'hello-ack') {
+      if (!message.target || message.target === ownId) markPaired({ peerId: message.from, deviceName: message.fromName });
+    } else if (message.type === 'plan' && (!message.target || message.target === ownId) && message.plan) {
+      markPaired({ peerId: message.from, deviceName: message.fromName });
+      onPlanReceived?.(message.plan, { peerId: message.from, deviceName: message.fromName, transport });
+      setStatus(`Plan received from ${message.fromName || 'teammate'}`);
+    } else if (message.type === 'rehearsal' && (!message.target || message.target === ownId)) {
+      onRehearsalSync?.(message.step, { peerId: message.from, deviceName: message.fromName });
+    } else if (message.type === 'unpair' && (!message.target || message.target === ownId)) {
+      const removed = peers.get(message.from);
+      blockedPeers.add(message.from);
+      if (removed) { peers.delete(message.from); onPeerUnpaired?.(removed.peerId, removed); }
+      setStatus(`${message.fromName || 'Teammate'} disconnected`);
+    }
+  }
+  function attachRoom(code, nextRole) {
+    const normalized = normalizeRoomCode(code);
+    if (!normalized || normalized.length < 6) throw new Error('Room codes must contain at least 6 letters or numbers.');
+    closeRoom();
+    roomCode = normalized;
+    role = nextRole;
+    blockedPeers.clear();
+    transport = 'broadcast';
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(`5ma-room-${roomCode}`);
+      channel.onmessage = (event) => onMessage(event.data);
+    }
+    if (typeof window !== 'undefined') {
+      const handler = (event) => {
+        if (event.key !== STORAGE_SIGNAL_KEY || !event.newValue) return;
+        try { onMessage(JSON.parse(event.newValue)); } catch { /* ignore invalid signal */ }
+      };
+      window.addEventListener('storage', handler);
+      listeners.add(() => window.removeEventListener('storage', handler));
+    }
+    setStatus(nextRole === 'host' ? `Room ${roomCode} is ready` : `Joining room ${roomCode}`);
+    if (nextRole === 'joiner' || nextRole === 'guest') sendRaw({ type: 'hello' });
+    return roomCode;
+  }
+  function closeRoom() {
+    channel?.close(); channel = null;
+    listeners.forEach((remove) => remove()); listeners.clear();
+  }
+  function generateRoomCode() { return randomRoomCode(); }
+  function hostRoom(code = generateRoomCode()) { return attachRoom(code, 'host'); }
+  function joinRoom(input) {
+    const invite = decodeInviteToken(input);
+    const code = invite?.roomCode || normalizeRoomCode(input);
+    attachRoom(code, 'guest');
+    if (invite?.plan) onPlanReceived?.(invite.plan, { peerId: invite.deviceId || `invite-${code}`, deviceName: invite.deviceName || 'Invite sender', transport: 'invite' });
+    return { roomCode: code, invite: Boolean(invite), planReceived: Boolean(invite?.plan) };
+  }
+  function encodeInviteToken(plan = getActivePlan?.()) {
+    if (!plan) throw new Error('An active plan is required to create an invite token.');
+    return `${TOKEN_PREFIX}${encodeBase64Url({ v: 1, roomCode: roomCode || generateRoomCode(), deviceId: ownId, deviceName: ownName, plan })}`;
+  }
+  function decodeInviteToken(input) {
+    let value = String(input || '').trim();
     try {
-      bc = new window.BroadcastChannel(CHANNEL_NAME);
-    } catch {
-      bc = null;
-    }
-  }
-
-  function currentName() {
-    return (typeof getDeviceName === 'function' ? getDeviceName() : null) || deviceName || 'Planner Device';
-  }
-
-  function emitStatus(message) {
-    if (message) lastEvent = message;
-    onStatusChange?.(getStatus());
-  }
-
-  function getStatus() {
-    return {
-      roomCode: activeRoomCode,
-      role: roomRole,
-      autoSharePlanId: autoSharePlanIdOnPair,
-      lastEvent,
-      transport: bc ? 'BroadcastChannel + Local Relay' : 'Local Relay',
-    };
-  }
-
-  function postEnvelope(envelope) {
-    const msg = {
-      protocol: CHANNEL_NAME,
-      msgId: `${deviceId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: Date.now(),
-      senderId: deviceId,
-      senderName: currentName(),
-      ...envelope,
-    };
-    seenMessageIds.add(msg.msgId);
-    if (seenMessageIds.size > 300) {
-      const first = seenMessageIds.values().next().value;
-      seenMessageIds.delete(first);
-    }
-
-    if (bc) {
-      try {
-        bc.postMessage(msg);
-      } catch {
-        // ignore
+      if (/^https?:/i.test(value)) {
+        const url = new URL(value);
+        value = url.searchParams.get('invite') || url.hash.replace(/^#/, '') || url.searchParams.get('room') || '';
       }
-    }
+    } catch { /* not a URL */ }
+    if (!value.startsWith(TOKEN_PREFIX)) return null;
     try {
-      window.localStorage.setItem(RELAY_STORAGE_KEY, JSON.stringify(msg));
-    } catch {
-      // ignore
-    }
+      const payload = decodeBase64Url(value.slice(TOKEN_PREFIX.length));
+      if (payload?.v !== 1 || !payload.plan) return null;
+      return { ...payload, roomCode: normalizeRoomCode(payload.roomCode) };
+    } catch { return null; }
   }
-
-  function handleIncoming(msg) {
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.protocol !== CHANNEL_NAME) return;
-    if (!msg.msgId || seenMessageIds.has(msg.msgId)) return;
-    seenMessageIds.add(msg.msgId);
-    if (msg.senderId === deviceId) return;
-    if (msg.targetPeerId && msg.targetPeerId !== deviceId) return;
-
-    const senderPeer = {
-      deviceId: msg.senderId,
-      deviceName: msg.senderName || 'Partner Device',
-      roomCode: msg.roomCode || activeRoomCode || '',
-      pairedAt: new Date().toISOString(),
-    };
-
-    switch (msg.type) {
-      case 'pair-request': {
-        if (roomRole !== 'host' || !activeRoomCode || msg.roomCode !== activeRoomCode) return;
-        onPeerPaired?.(senderPeer, { autoSharePlanId: autoSharePlanIdOnPair });
-        postEnvelope({
-          type: 'pair-accept',
-          roomCode: activeRoomCode,
-          targetPeerId: msg.senderId,
-        });
-        emitStatus(`Paired with ${senderPeer.deviceName} in room ${activeRoomCode}.`);
-
-        // If host explicitly consented to share the active plan for this room, send it now!
-        if (autoSharePlanIdOnPair) {
-          const plan = getActivePlan?.();
-          if (plan && plan.id === autoSharePlanIdOnPair) {
-            const authorized = typeof getAuthorizedPeers === 'function'
-              ? getAuthorizedPeers(plan.id)
-              : [];
-            if (authorized.includes(msg.senderId)) {
-              window.setTimeout(() => {
-                postEnvelope({
-                  type: 'plan-transfer',
-                  roomCode: activeRoomCode,
-                  targetPeerId: msg.senderId,
-                  payload: { plan },
-                });
-                emitStatus(`Sent “${plan.setup?.title || 'Plan'}” to ${senderPeer.deviceName}.`);
-              }, 60);
-            }
-          }
-        }
-        break;
-      }
-
-      case 'pair-accept': {
-        if (roomRole !== 'guest' || !activeRoomCode || msg.roomCode !== activeRoomCode) return;
-        onPeerPaired?.(senderPeer, { autoSharePlanId: null });
-        emitStatus(`Connected to ${senderPeer.deviceName} in room ${activeRoomCode}.`);
-        break;
-      }
-
-      case 'plan-transfer': {
-        const authorized = typeof isPaired === 'function' ? isPaired(msg.senderId) : false;
-        if (!authorized) {
-          emitStatus(`Rejected unauthorized plan transfer from ${senderPeer.deviceName}.`);
-          return;
-        }
-        if (msg.payload && msg.payload.plan) {
-          onPlanReceived?.(msg.payload.plan, senderPeer);
-          emitStatus(`Received plan from ${senderPeer.deviceName}.`);
-        }
-        break;
-      }
-
-      case 'rehearsal-step': {
-        const authorized = typeof isPaired === 'function' ? isPaired(msg.senderId) : false;
-        if (!authorized) return;
-        if (msg.payload && msg.payload.step) {
-          onRehearsalSync?.({
-            ...msg.payload.step,
-            senderId: msg.senderId,
-            senderName: senderPeer.deviceName,
-          });
-        }
-        break;
-      }
-
-      case 'peer-unpair': {
-        if (typeof isPaired === 'function' && isPaired(msg.senderId)) {
-          onPeerUnpaired?.(msg.senderId, { remoteInitiated: true, peerName: senderPeer.deviceName });
-          emitStatus(`${senderPeer.deviceName} unpaired from this device.`);
-        }
-        break;
-      }
-
-      default:
-        break;
-    }
+  function broadcastPlanUpdate(plan = getActivePlan?.()) {
+    return plan ? sendRaw({ type: 'plan', plan }) : false;
   }
-
-  const onBcMessage = (event) => handleIncoming(event.data);
-  const onStorageEvent = (event) => {
-    if (event.key !== RELAY_STORAGE_KEY || !event.newValue) return;
-    try {
-      handleIncoming(JSON.parse(event.newValue));
-    } catch {
-      // ignore malformed relay entries
-    }
-  };
-
-  if (bc) bc.addEventListener('message', onBcMessage);
-  window.addEventListener('storage', onStorageEvent);
-
-  function createRoom({ sharePlanId = null } = {}) {
-    activeRoomCode = generateRoomCode();
-    roomRole = 'host';
-    autoSharePlanIdOnPair = sharePlanId || null;
-    const shareUrl = `${window.location.origin}${window.location.pathname}?room=${activeRoomCode}#share`;
-    emitStatus(`Room ${activeRoomCode} is open and waiting for a partner.`);
-    return { roomCode: activeRoomCode, shareUrl };
-  }
-
-  function joinRoom(rawCode) {
-    const code = normalizeRoomCode(rawCode);
-    if (code.length < 4) {
-      return { ok: false, error: 'Enter a valid room code (at least 4 characters).' };
-    }
-    activeRoomCode = code;
-    roomRole = 'guest';
-    autoSharePlanIdOnPair = null;
-    postEnvelope({
-      type: 'pair-request',
-      roomCode: code,
+  function broadcastRehearsalStep(step) { return sendRaw({ type: 'rehearsal', step }); }
+  async function createWebRtcOffer() {
+    if (typeof RTCPeerConnection === 'undefined') throw new Error('WebRTC is not available in this browser.');
+    connection?.close();
+    connection = new RTCPeerConnection();
+    dataChannel = connection.createDataChannel('5ma-sync');
+    dataChannel.onmessage = (event) => { try { onMessage(JSON.parse(event.data)); } catch { /* ignore invalid packets */ } };
+    await connection.setLocalDescription(await connection.createOffer());
+    await new Promise((resolve) => {
+      if (connection.iceGatheringState === 'complete') return resolve();
+      const timer = setTimeout(resolve, 1200);
+      connection.addEventListener('icegatheringstatechange', () => { if (connection.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); } });
     });
-    emitStatus(`Pairing request sent to room ${code}…`);
-    return { ok: true, roomCode: code };
+    transport = 'webrtc';
+    return JSON.stringify(connection.localDescription);
   }
-
-  function leaveRoom() {
-    activeRoomCode = null;
-    roomRole = null;
-    autoSharePlanIdOnPair = null;
-    emitStatus('Closed active pairing room.');
-  }
-
-  function sendPlanToPeer(plan, peerId) {
-    if (!plan || !peerId) return false;
-    if (typeof isPaired === 'function' && !isPaired(peerId)) return false;
-    const authorized = typeof getAuthorizedPeers === 'function'
-      ? getAuthorizedPeers(plan.id)
-      : [];
-    if (!authorized.includes(peerId)) return false;
-
-    postEnvelope({
-      type: 'plan-transfer',
-      roomCode: activeRoomCode || '',
-      targetPeerId: peerId,
-      payload: { plan },
+  async function acceptWebRtcOffer(offer) {
+    if (typeof RTCPeerConnection === 'undefined') throw new Error('WebRTC is not available in this browser.');
+    connection?.close();
+    connection = new RTCPeerConnection();
+    connection.ondatachannel = (event) => {
+      dataChannel = event.channel;
+      dataChannel.onmessage = (message) => { try { onMessage(JSON.parse(message.data)); } catch { /* ignore invalid packets */ } };
+      markPaired(peer || { peerId: 'manual-webrtc-peer', deviceName: 'Teammate' }, 'webrtc');
+    };
+    const description = typeof offer === 'string' ? JSON.parse(offer) : offer;
+    await connection.setRemoteDescription(description);
+    await connection.setLocalDescription(await connection.createAnswer());
+    await new Promise((resolve) => {
+      if (connection.iceGatheringState === 'complete') return resolve();
+      const timer = setTimeout(resolve, 1200);
+      connection.addEventListener('icegatheringstatechange', () => { if (connection.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); } });
     });
-    emitStatus(`Sent “${plan.setup?.title || 'Plan'}” to paired device.`);
+    transport = 'webrtc';
+    return JSON.stringify(connection.localDescription);
+  }
+  async function completeWebRtcAnswer(answer) {
+    if (!connection) throw new Error('Create a WebRTC offer before applying an answer.');
+    await connection.setRemoteDescription(typeof answer === 'string' ? JSON.parse(answer) : answer);
+    transport = 'webrtc';
+    peer = { peerId: 'manual-webrtc-peer', deviceName: 'Teammate' };
     return true;
   }
-
-  function broadcastPlanUpdate(plan) {
-    if (!plan || !plan.id) return 0;
-    const authorized = typeof getAuthorizedPeers === 'function'
-      ? getAuthorizedPeers(plan.id)
-      : [];
-    if (!authorized.length) return 0;
-    let sent = 0;
-    for (const peerId of authorized) {
-      if (sendPlanToPeer(plan, peerId)) sent += 1;
-    }
-    return sent;
-  }
-
-  function broadcastRehearsalStep(step) {
-    if (!step || !step.planId) return 0;
-    const authorized = typeof getAuthorizedPeers === 'function'
-      ? getAuthorizedPeers(step.planId)
-      : [];
-    if (!authorized.length) return 0;
-    let sent = 0;
-    for (const peerId of authorized) {
-      if (typeof isPaired === 'function' && !isPaired(peerId)) continue;
-      postEnvelope({
-        type: 'rehearsal-step',
-        roomCode: activeRoomCode || '',
-        targetPeerId: peerId,
-        payload: { step },
-      });
-      sent += 1;
-    }
-    return sent;
-  }
-
   function unpairPeer(peerId) {
-    if (!peerId) return false;
-    postEnvelope({
-      type: 'peer-unpair',
-      roomCode: activeRoomCode || '',
-      targetPeerId: peerId,
-    });
-    onPeerUnpaired?.(peerId, { remoteInitiated: false });
-    emitStatus('Unpaired device and revoked plan sync access.');
+    const record = peers.get(peerId);
+    if (!record) return false;
+    blockedPeers.add(peerId);
+    sendRaw({ type: 'unpair', target: peerId });
+    peers.delete(peerId);
+    onPeerUnpaired?.(peerId, record);
+    setStatus(`Unpaired ${record.deviceName}`);
     return true;
   }
-
   function destroy() {
-    if (bc) {
-      bc.removeEventListener('message', onBcMessage);
-      bc.close();
-    }
-    window.removeEventListener('storage', onStorageEvent);
+    if (destroyed) return;
+    destroyed = true;
+    for (const id of [...peers.keys()]) unpairPeer(id);
+    closeRoom();
+    dataChannel?.close(); connection?.close();
+    dataChannel = null; connection = null;
   }
+
+  // Compatibility surface for the current Share view.
+  function createRoom() { const code = hostRoom(); return { roomCode: code }; }
+  function leaveRoom() { closeRoom(); roomCode = ''; role = ''; setStatus('Disconnected'); }
+  function getStatus() { return status(); }
+  function sendPlanToPeer(plan, peerId) { return sendRaw({ type: 'plan', plan, target: peerId }); }
 
   return {
-    createRoom,
-    joinRoom,
-    leaveRoom,
-    sendPlanToPeer,
-    broadcastPlanUpdate,
-    broadcastRehearsalStep,
-    unpairPeer,
-    getStatus,
-    destroy,
+    generateRoomCode, encodeInviteToken, decodeInviteToken, hostRoom, joinRoom,
+    broadcastPlanUpdate, broadcastRehearsalStep, createWebRtcOffer,
+    acceptWebRtcOffer, completeWebRtcAnswer, unpairPeer, destroy,
+    createRoom, leaveRoom, getStatus, sendPlanToPeer,
   };
 }
