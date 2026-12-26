@@ -1,426 +1,1027 @@
-import { getTacticById, TACTICS } from '../../shared/tactics.js';
 import {
+  LIKELIHOODS,
+  RISK_LEVELS,
+  computeTreeStats,
   countDescendants,
-  escapeHtml,
-  getAllNodes,
-  getChildren,
-  getMaxDepth,
-  getNode,
-  getNodePath,
-  LIKELIHOOD_LABELS,
-  RISK_LABELS,
-} from '../../shared/tree-utils.js';
+  getMainPath,
+  getPathToNode,
+} from '../../shared/schema.js';
+import * as tacticsMod from '../../shared/tactics.js';
+import { generateSuggestedChildNode } from '../generator/tree-generator.js';
+import { renderTreeMap } from './tree-map.js';
+
+const LIKELIHOOD_LABELS = {
+  likely: 'Likely',
+  neutral: 'Neutral',
+  unlikely: 'Unlikely',
+};
+
+const RISK_LABELS = {
+  low: 'Low risk',
+  medium: 'Medium risk',
+  high: 'High risk',
+};
+
+const NEXT_LIKELIHOOD = {
+  likely: 'neutral',
+  neutral: 'unlikely',
+  unlikely: 'likely',
+};
+
+function getTacticsList() {
+  return tacticsMod.TACTICS || [];
+}
+
+function getTacticSafe(tacticId) {
+  const list = getTacticsList();
+  return (
+    tacticsMod.getTactic?.(tacticId) ||
+    tacticsMod.getTacticById?.(tacticId) ||
+    list.find((t) => t.id === tacticId) ||
+    list[0] ||
+    { id: tacticId || 'reframe', name: tacticId || 'Tactic', shortDesc: '' }
+  );
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function ensureTreeViewStyles(doc) {
+  if (!doc || doc.getElementById('tree-view-styles')) return;
+  const style = doc.createElement('style');
+  style.id = 'tree-view-styles';
+  style.textContent = `
+    .tree-header-bar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.85rem;
+    }
+    .tree-plan-title {
+      margin: 0;
+      font-size: 1.1rem;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .tree-plan-meta {
+      margin: 0.2rem 0 0;
+      font-size: 0.82rem;
+      color: var(--ink-secondary);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      align-items: center;
+    }
+    .tree-mode-group {
+      display: inline-flex;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 0.2rem;
+      gap: 0.2rem;
+    }
+    .tree-mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.38rem 0.75rem;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+    }
+    .tree-mode-btn.is-active {
+      background: var(--surface);
+      color: var(--primary);
+      box-shadow: var(--shadow-sm);
+    }
+    .tree-toolbar-left,
+    .tree-toolbar-right {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .focus-path-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+      min-width: 0;
+    }
+    .focus-breadcrumbs {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.25rem;
+      padding: 0.55rem 0.75rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      font-size: 0.78rem;
+    }
+    .focus-crumb-sep {
+      color: var(--ink-muted);
+      user-select: none;
+    }
+    .focus-crumb-current {
+      font-weight: 700;
+      color: var(--ink);
+      padding: 0.1rem 0.25rem;
+    }
+    .focus-active-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 5px solid var(--primary);
+      border-radius: var(--radius-lg);
+      padding: 1rem;
+      box-shadow: var(--shadow-sm);
+    }
+    .focus-active-card.is-me {
+      border-left-color: var(--success);
+    }
+    .focus-active-card.is-them {
+      border-left-color: var(--danger);
+    }
+    .focus-active-label {
+      margin: 0.4rem 0 0.35rem;
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .focus-active-line {
+      margin: 0 0 0.45rem;
+      font-size: 0.96rem;
+      line-height: 1.5;
+      color: var(--ink);
+    }
+    .focus-active-reason {
+      margin: 0;
+      padding: 0.5rem 0.65rem;
+      background: var(--surface-muted);
+      border-radius: var(--radius-sm);
+      font-size: 0.82rem;
+      color: var(--ink-secondary);
+    }
+    .focus-card-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+      margin-top: 0.85rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--border);
+    }
+    .focus-children-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .focus-children-title {
+      margin: 0;
+      font-size: 0.9rem;
+      font-weight: 700;
+      color: var(--ink-secondary);
+    }
+    .focus-children-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.7rem;
+    }
+    .focus-child-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--primary);
+      border-radius: var(--radius-md);
+      padding: 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      transition: box-shadow 0.15s ease, border-color 0.15s ease;
+    }
+    .focus-child-card.is-me {
+      border-left-color: var(--success);
+    }
+    .focus-child-card.is-them {
+      border-left-color: var(--danger);
+    }
+    .focus-child-card.is-selected {
+      box-shadow: 0 0 0 2px var(--accent);
+      background: var(--primary-soft);
+    }
+    .focus-child-card.is-main-path {
+      border-color: var(--primary);
+    }
+    .focus-child-title {
+      margin: 0;
+      font-size: 0.9rem;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .focus-child-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+      margin-top: 0.25rem;
+    }
+    .likelihood-toggle-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      border-radius: 999px;
+      padding: 0.14rem 0.5rem;
+      font-size: 0.72rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .likelihood-toggle-btn.is-likely {
+      background: var(--success-soft);
+      border-color: var(--me-border);
+      color: var(--me-ink);
+    }
+    .likelihood-toggle-btn.is-unlikely {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-ink);
+    }
+    .editor-form {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+    .editor-row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .editor-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      padding-top: 0.5rem;
+      border-top: 1px solid var(--border);
+    }
+    .pill-group-compact {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .pill-btn-sm {
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--ink-secondary);
+      border-radius: 999px;
+      padding: 0.24rem 0.6rem;
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pill-btn-sm.is-selected {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+    .btn-danger-outline {
+      border: 1px solid var(--them-border);
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+    .btn-danger-outline:hover {
+      background: #fee2e2;
+    }
+    @media (max-width: 640px) {
+      .tree-toolbar {
+        padding: 0.65rem 0.75rem;
+      }
+      .focus-active-card {
+        padding: 0.85rem;
+      }
+      .node-inspector {
+        position: static;
+      }
+    }
+  `;
+  doc.head.appendChild(style);
+}
 
 export function initTreeView({ rootEl, store, tacticsModal, onPlanMutated, onToast }) {
-  let likelihoodFilter = 'all';
+  if (!rootEl) throw new TypeError('initTreeView requires rootEl');
+  ensureTreeViewStyles(rootEl.ownerDocument);
 
-  window.addEventListener('planner:focus-node', (event) => {
-    const nodeId = event.detail?.nodeId;
+  let viewMode = 'focus'; // 'focus' | 'map'
+  let likelihoodFilter = 'all'; // 'all' | 'likely' | 'neutral' | 'unlikely'
+  let focusNodeId = null;
+  let selectedNodeId = null;
+  let mapZoom = 0.9;
+  let lastPlanId = null;
+
+  function notifyMutation(plan, message) {
+    if (message) onToast?.(message);
+    onPlanMutated?.(plan);
+  }
+
+  function resolveValidIds(plan) {
+    if (!plan || !plan.nodes || !plan.rootId) {
+      focusNodeId = null;
+      selectedNodeId = null;
+      return;
+    }
+    if (plan.id !== lastPlanId) {
+      lastPlanId = plan.id;
+      focusNodeId = plan.rootId;
+      selectedNodeId = plan.rootId;
+      return;
+    }
+    if (!focusNodeId || !plan.nodes[focusNodeId]) {
+      focusNodeId = plan.rootId;
+    }
+    if (!selectedNodeId || !plan.nodes[selectedNodeId]) {
+      selectedNodeId = focusNodeId || plan.rootId;
+    }
+  }
+
+  function ensureAncestorsExpanded(plan, nodeId) {
+    const path = getPathToNode(plan, nodeId);
+    for (const ancestor of path) {
+      if (ancestor.id !== nodeId && ancestor.collapsed) {
+        store.toggleCollapse(ancestor.id);
+      }
+    }
+  }
+
+  function focusNode(nodeId, opts = {}) {
     const plan = store.getActivePlan();
     if (!plan || !nodeId || !plan.nodes[nodeId]) return;
-    // Expand all ancestors so the target node is visible
-    const path = getNodePath(plan, nodeId);
-    const collapsed = new Set(plan.collapsedNodeIds || []);
-    let changed = false;
-    for (const ancestor of path) {
-      if (collapsed.delete(ancestor.id)) changed = true;
+    ensureAncestorsExpanded(plan, nodeId);
+    focusNodeId = nodeId;
+    selectedNodeId = nodeId;
+    if (opts.mode === 'focus' || opts.mode === 'map') {
+      viewMode = opts.mode;
     }
-    if (changed) {
-      plan.collapsedNodeIds = [...collapsed];
-    }
-    store.setSelectedNode(nodeId);
-    window.requestAnimationFrame(() => {
-      const card = rootEl.querySelector(`.tree-node-card[data-node-id="${CSS.escape(nodeId)}"]`);
-      card?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    });
+    render();
+  }
+
+  function setMode(mode) {
+    if (mode !== 'focus' && mode !== 'map') return;
+    viewMode = mode;
+    render();
+  }
+
+  function handleWindowFocusNode(event) {
+    const nodeId = event.detail?.nodeId;
+    if (nodeId) focusNode(nodeId);
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('planner:focus-node', handleWindowFocusNode);
+  }
+
+  const unsubscribe = store.subscribe(() => {
+    render();
   });
 
-  function nodeMatchesFilter(node) {
-    if (likelihoodFilter === 'all') return true;
-    if (likelihoodFilter === 'likely') return node.likelihood === 'likely';
-    if (likelihoodFilter === 'possible') return node.likelihood === 'likely' || node.likelihood === 'possible';
-    return true;
-  }
-
-  function subtreeMatchesFilter(plan, nodeId) {
-    const node = getNode(plan, nodeId);
-    if (!node) return false;
-    if (node.depth === 1 || nodeMatchesFilter(node)) return true;
-    return (node.children || []).some((cid) => subtreeMatchesFilter(plan, cid));
-  }
-
-  function renderNodeBranch(plan, nodeId, selectedId, collapsedSet) {
-    const node = getNode(plan, nodeId);
-    if (!node) return '';
-    if (!subtreeMatchesFilter(plan, nodeId)) return '';
-
-    const tactic = getTacticById(node.tacticId);
-    const children = getChildren(plan, nodeId);
-    const isCollapsed = collapsedSet.has(node.id);
-    const isSelected = node.id === selectedId;
-    const isMe = node.speaker === 'me';
-    const descCount = isCollapsed ? countDescendants(plan, node.id) : 0;
-    const dimmed = !nodeMatchesFilter(node) && node.depth > 1;
+  function renderPlanHeader(plan, stats) {
+    const state = store.getState();
+    const plans = Object.values(state.plans || {});
+    const counterpart = plan.setup?.counterpart || 'Counterpart';
 
     return `
-      <div class="tree-branch-group" data-branch-id="${escapeHtml(node.id)}">
-        <div
-          class="tree-node-card ${isMe ? 'is-me' : 'is-them'} ${isSelected ? 'is-selected' : ''} ${dimmed ? 'is-dimmed' : ''}"
-          data-node-id="${escapeHtml(node.id)}"
-          role="button"
-          tabindex="0"
-          aria-pressed="${isSelected ? 'true' : 'false'}"
-        >
-          <div class="tree-node-meta">
-            <span class="badge">Move ${node.depth}</span>
-            <span class="badge speaker-badge ${isMe ? 'speaker-me' : 'speaker-them'}">
-              ${isMe ? 'You' : escapeHtml(plan.setup.counterpart || 'Counterpart')}
-            </span>
-            <button
-              type="button"
-              class="badge tactic-tag tactic-link-btn"
-              data-open-tactic="${escapeHtml(tactic.id)}"
-              title="Open plain-language definition for ${escapeHtml(tactic.name)}"
-            >
-              ${escapeHtml(tactic.name)}
-            </button>
-            <span class="badge likelihood-${escapeHtml(node.likelihood)}">
-              ${escapeHtml(LIKELIHOOD_LABELS[node.likelihood] || node.likelihood)}
-            </span>
-            ${!isMe ? `
-              <span class="badge risk-${escapeHtml(node.risk)}">
-                ${escapeHtml(RISK_LABELS[node.risk] || node.risk)}
-              </span>
-            ` : ''}
-            ${children.length > 0 ? `
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm collapse-toggle-btn"
-                data-toggle-collapse="${escapeHtml(node.id)}"
-                aria-expanded="${isCollapsed ? 'false' : 'true'}"
-                style="margin-left:auto; padding:0.15rem 0.45rem; font-size:0.74rem;"
-              >
-                ${isCollapsed ? `▸ Show ${descCount} hidden` : `▾ Collapse (${children.length})`}
-              </button>
-            ` : ''}
-          </div>
-          <p class="tree-node-line">${escapeHtml(node.line)}</p>
-          ${node.reason ? `<p class="tree-node-reason">${escapeHtml(node.reason)}</p>` : ''}
+      <div class="tree-header-bar">
+        <div>
+          <h2 class="tree-plan-title">${escapeHtml(plan.setup?.title || 'Untitled Conversation Plan')}</h2>
+          <p class="tree-plan-meta">
+            <span>With <strong>${escapeHtml(counterpart)}</strong></span>
+            <span>•</span>
+            <span>${stats.totalNodes} moves across ${stats.maxLevel} levels</span>
+            <span>•</span>
+            <span>${stats.readinessPct}% rehearsed</span>
+          </p>
         </div>
-
-        ${children.length > 0 && !isCollapsed ? `
-          <div class="tree-children">
-            ${children.map((child) => renderNodeBranch(plan, child.id, selectedId, collapsedSet)).join('')}
+        ${plans.length > 1 ? `
+          <div class="field" style="min-width:200px;">
+            <label class="field-label" for="tree-plan-select" style="font-size:0.74rem;">Active plan</label>
+            <select id="tree-plan-select" class="input" style="padding:0.35rem 0.6rem; font-size:0.84rem;">
+              ${plans.map((p) => `
+                <option value="${escapeHtml(p.id)}" ${p.id === plan.id ? 'selected' : ''}>
+                  ${escapeHtml(p.setup?.title || p.id)}
+                </option>
+              `).join('')}
+            </select>
           </div>
         ` : ''}
       </div>
     `;
   }
 
-  function renderInspector(plan, selectedId) {
-    const node = getNode(plan, selectedId) || getNode(plan, plan.rootId);
-    if (!node) return '<p class="muted">Select a move to inspect or edit.</p>';
-    const path = getNodePath(plan, node.id);
-    const tactic = getTacticById(node.tacticId);
-    const isMe = node.speaker === 'me';
-    const isRoot = node.id === plan.rootId;
+  function renderToolbar() {
+    const canUndo = store.canUndo();
+    const filterOptions = [
+      { id: 'all', label: 'All' },
+      { id: 'likely', label: 'Likely' },
+      { id: 'neutral', label: 'Neutral' },
+      { id: 'unlikely', label: 'Unlikely' },
+    ];
 
     return `
-      <div class="node-breadcrumb" aria-label="Move path">
-        ${path.map((step, i) => `
-          <button type="button" class="breadcrumb-btn" data-select-node="${escapeHtml(step.id)}">
-            M${step.depth} (${step.speaker === 'me' ? 'You' : 'Them'})
-          </button>
-          ${i < path.length - 1 ? '<span aria-hidden="true">›</span>' : ''}
-        `).join('')}
-      </div>
-
-      <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;">
-        <h3 style="margin:0; font-size:1.02rem;">
-          Edit Move ${node.depth} · ${isMe ? 'Your Turn' : 'Counterpart Turn'}
-        </h3>
-        <span class="badge speaker-badge ${isMe ? 'speaker-me' : 'speaker-them'}">
-          Level ${node.depth} of 5
-        </span>
-      </div>
-
-      <form id="node-inspector-form" class="form-grid" data-editing-node="${escapeHtml(node.id)}">
-        <div class="field">
-          <label class="field-label" for="inspector-line">Spoken Line</label>
-          <textarea id="inspector-line" name="line" class="textarea" rows="3" maxlength="800">${escapeHtml(node.line)}</textarea>
-        </div>
-
-        <div class="field">
-          <label class="field-label" for="inspector-reason">Strategic Reason</label>
-          <textarea id="inspector-reason" name="reason" class="textarea" rows="2" maxlength="500">${escapeHtml(node.reason)}</textarea>
-        </div>
-
-        <div class="field">
-          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem;">
-            <label class="field-label" for="inspector-tactic">Tactic Tag</label>
-            <button type="button" class="btn btn-ghost btn-sm" data-open-tactic="${escapeHtml(tactic.id)}">
-              View Tactic Guide
-            </button>
+      <div class="tree-toolbar">
+        <div class="tree-toolbar-left">
+          <div class="tree-mode-group" role="tablist" aria-label="Tree explorer mode">
+            <button
+              type="button"
+              role="tab"
+              class="tree-mode-btn ${viewMode === 'focus' ? 'is-active' : ''}"
+              data-tree-mode="focus"
+              aria-selected="${viewMode === 'focus' ? 'true' : 'false'}"
+            >Focus Path</button>
+            <button
+              type="button"
+              role="tab"
+              class="tree-mode-btn ${viewMode === 'map' ? 'is-active' : ''}"
+              data-tree-mode="map"
+              aria-selected="${viewMode === 'map' ? 'true' : 'false'}"
+            >Tree Map</button>
           </div>
-          <select id="inspector-tactic" name="tacticId" class="select">
-            ${TACTICS.map((t) => `
-              <option value="${escapeHtml(t.id)}" ${t.id === node.tacticId ? 'selected' : ''}>
-                ${escapeHtml(t.name)} (${escapeHtml(t.category)})
-              </option>
+
+          <div class="pill-group-compact" role="group" aria-label="Filter branches by likelihood">
+            ${filterOptions.map((opt) => `
+              <button
+                type="button"
+                class="pill-btn-sm ${likelihoodFilter === opt.id ? 'is-selected' : ''}"
+                data-likelihood-filter="${opt.id}"
+                aria-pressed="${likelihoodFilter === opt.id ? 'true' : 'false'}"
+              >${opt.label}</button>
             `).join('')}
-          </select>
-          <div class="tactic-inline-tip">
-            <strong>${escapeHtml(tactic.name)}:</strong> ${escapeHtml(tactic.summary)}
           </div>
         </div>
 
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.75rem;">
-          <div class="field">
-            <label class="field-label" for="inspector-likelihood">Likelihood</label>
-            <select id="inspector-likelihood" name="likelihood" class="select">
-              <option value="likely" ${node.likelihood === 'likely' ? 'selected' : ''}>Likely</option>
-              <option value="possible" ${node.likelihood === 'possible' ? 'selected' : ''}>Possible</option>
-              <option value="unlikely" ${node.likelihood === 'unlikely' ? 'selected' : ''}>Unlikely</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label class="field-label" for="inspector-risk">Objection Risk</label>
-            <select id="inspector-risk" name="risk" class="select">
-              <option value="high" ${node.risk === 'high' ? 'selected' : ''}>High Risk</option>
-              <option value="medium" ${node.risk === 'medium' ? 'selected' : ''}>Medium Risk</option>
-              <option value="low" ${node.risk === 'low' ? 'selected' : ''}>Low Risk</option>
-            </select>
-          </div>
+        <div class="tree-toolbar-right">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-tree-undo
+            ${canUndo ? '' : 'disabled'}
+          >↶ Undo</button>
         </div>
-
-        <div style="display:flex; flex-wrap:wrap; gap:0.5rem; padding-top:0.25rem;">
-          <button type="submit" class="btn btn-primary btn-sm" id="save-node-btn">Save Branch</button>
-          ${node.depth < 5 ? `
-            <button type="button" class="btn btn-secondary btn-sm" id="add-child-branch-btn">+ Add Child Move</button>
-          ` : ''}
-          ${!isRoot ? `
-            <button type="button" class="btn btn-danger btn-sm" id="prune-branch-btn">Prune Branch</button>
-          ` : ''}
-        </div>
-      </form>
+      </div>
     `;
+  }
+
+  function renderFocusPath(plan, mainPathIds) {
+    const activeNode = plan.nodes[focusNodeId] || plan.nodes[plan.rootId];
+    if (!activeNode) return '';
+
+    const path = getPathToNode(plan, activeNode.id);
+    const tactic = getTacticSafe(activeNode.tacticId);
+    const isMe = activeNode.speaker === 'me';
+    const counterpart = plan.setup?.counterpart || 'Counterpart';
+    const allChildren = (activeNode.childIds || []).map((id) => plan.nodes[id]).filter(Boolean);
+    const visibleChildren = likelihoodFilter === 'all'
+      ? allChildren
+      : allChildren.filter((c) => c.likelihood === likelihoodFilter);
+    const hiddenByFilterCount = allChildren.length - visibleChildren.length;
+    const collapsedDescendants = activeNode.collapsed ? countDescendants(plan, activeNode.id) : 0;
+
+    return `
+      <div class="focus-path-panel">
+        <nav class="focus-breadcrumbs" aria-label="Move path breadcrumbs">
+          ${path.map((crumb, idx) => {
+            const isLast = idx === path.length - 1;
+            const label = `M${crumb.depth}: ${crumb.label}`;
+            if (isLast) {
+              return `<span class="focus-crumb-current">${escapeHtml(label)}</span>`;
+            }
+            return `
+              <button type="button" class="breadcrumb-btn" data-focus-node="${escapeHtml(crumb.id)}">
+                ${escapeHtml(label)}
+              </button>
+              <span class="focus-crumb-sep" aria-hidden="true">›</span>
+            `;
+          }).join('')}
+        </nav>
+
+        <article class="focus-active-card ${isMe ? 'is-me' : 'is-them'}">
+          <div class="tree-node-meta">
+            <span class="badge">Move ${activeNode.depth} of 5</span>
+            <span class="badge speaker-badge ${isMe ? 'speaker-me' : 'speaker-them'}">
+              ${isMe ? 'You' : escapeHtml(counterpart)}
+            </span>
+            <button
+              type="button"
+              class="badge tactic-tag tactic-link-btn"
+              data-open-tactic="${escapeHtml(tactic.id)}"
+              title="View tactic definition"
+            >${escapeHtml(tactic.name)}</button>
+            <button
+              type="button"
+              class="likelihood-toggle-btn is-${escapeHtml(activeNode.likelihood)}"
+              data-cycle-likelihood="${escapeHtml(activeNode.id)}"
+              title="Click to cycle likelihood"
+            >${escapeHtml(LIKELIHOOD_LABELS[activeNode.likelihood] || activeNode.likelihood)}</button>
+            <span class="badge risk-${escapeHtml(activeNode.riskLevel)}">
+              ${escapeHtml(RISK_LABELS[activeNode.riskLevel] || activeNode.riskLevel)}
+            </span>
+            ${activeNode.rehearsedCount > 0 ? `
+              <span class="badge">Rehearsed ×${activeNode.rehearsedCount}</span>
+            ` : ''}
+          </div>
+
+          <h3 class="focus-active-label">${escapeHtml(activeNode.label)}</h3>
+          <p class="focus-active-line">${escapeHtml(activeNode.line)}</p>
+          ${activeNode.reason ? `<p class="focus-active-reason"><strong>Why it works:</strong> ${escapeHtml(activeNode.reason)}</p>` : ''}
+
+          <div class="focus-card-actions">
+            ${activeNode.parentId && plan.nodes[activeNode.parentId] ? `
+              <button type="button" class="btn btn-secondary btn-sm" data-focus-node="${escapeHtml(activeNode.parentId)}">
+                ← Back to Move ${plan.nodes[activeNode.parentId].depth}
+              </button>
+            ` : ''}
+            <button type="button" class="btn btn-secondary btn-sm" data-edit-node="${escapeHtml(activeNode.id)}">
+              Edit Move
+            </button>
+            ${activeNode.depth < 5 ? `
+              <button type="button" class="btn btn-primary btn-sm" data-add-child="${escapeHtml(activeNode.id)}">
+                + Add Branch
+              </button>
+            ` : ''}
+            ${allChildren.length > 0 ? `
+              <button type="button" class="btn btn-ghost btn-sm" data-toggle-collapse="${escapeHtml(activeNode.id)}">
+                ${activeNode.collapsed ? `Expand (${collapsedDescendants})` : `Collapse (${allChildren.length})`}
+              </button>
+            ` : ''}
+          </div>
+        </article>
+
+        <div class="focus-children-header">
+          <h4 class="focus-children-title">
+            ${activeNode.depth >= 5
+              ? 'End of 5-Move Path'
+              : `Next Moves (${allChildren.length})`}
+          </h4>
+          ${hiddenByFilterCount > 0 ? `
+            <button type="button" class="btn btn-ghost btn-sm" data-likelihood-filter="all">
+              Show ${hiddenByFilterCount} filtered branch${hiddenByFilterCount === 1 ? '' : 'es'}
+            </button>
+          ` : ''}
+        </div>
+
+        ${activeNode.collapsed && allChildren.length > 0 ? `
+          <div class="card">
+            <div class="card-body" style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; flex-wrap:wrap;">
+              <p class="muted" style="margin:0;">
+                This branch is collapsed (${collapsedDescendants} hidden move${collapsedDescendants === 1 ? '' : 's'}).
+              </p>
+              <button type="button" class="btn btn-primary btn-sm" data-toggle-collapse="${escapeHtml(activeNode.id)}">
+                Expand branches
+              </button>
+            </div>
+          </div>
+        ` : visibleChildren.length > 0 ? `
+          <div class="focus-children-grid">
+            ${visibleChildren.map((child) => {
+              const childIsMe = child.speaker === 'me';
+              const childTactic = getTacticSafe(child.tacticId);
+              const isSelected = child.id === selectedNodeId;
+              const isMain = mainPathIds.has(child.id);
+              const grandChildrenCount = (child.childIds || []).filter((id) => Boolean(plan.nodes[id])).length;
+
+              return `
+                <article
+                  class="focus-child-card ${childIsMe ? 'is-me' : 'is-them'} ${isSelected ? 'is-selected' : ''} ${isMain ? 'is-main-path' : ''}"
+                  data-child-card="${escapeHtml(child.id)}"
+                >
+                  <div class="tree-node-meta">
+                    <span class="badge">Move ${child.depth}</span>
+                    <span class="badge speaker-badge ${childIsMe ? 'speaker-me' : 'speaker-them'}">
+                      ${childIsMe ? 'You' : escapeHtml(counterpart)}
+                    </span>
+                    ${isMain ? '<span class="badge" style="background:var(--primary); color:#fff;">Main path</span>' : ''}
+                    <button
+                      type="button"
+                      class="badge tactic-tag tactic-link-btn"
+                      data-open-tactic="${escapeHtml(childTactic.id)}"
+                    >${escapeHtml(childTactic.name)}</button>
+                    <button
+                      type="button"
+                      class="likelihood-toggle-btn is-${escapeHtml(child.likelihood)}"
+                      data-cycle-likelihood="${escapeHtml(child.id)}"
+                      title="Click to cycle likelihood"
+                    >${escapeHtml(LIKELIHOOD_LABELS[child.likelihood] || child.likelihood)}</button>
+                    ${child.collapsed ? `<span class="badge">Collapsed (+${countDescendants(plan, child.id)})</span>` : ''}
+                  </div>
+
+                  <h5 class="focus-child-title">${escapeHtml(child.label)}</h5>
+                  <p class="tree-node-line" style="font-weight:500;">${escapeHtml(child.line)}</p>
+                  ${child.reason ? `<p class="tree-node-reason">${escapeHtml(child.reason)}</p>` : ''}
+
+                  <div class="focus-child-foot">
+                    <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+                      <button type="button" class="btn btn-primary btn-sm" data-focus-node="${escapeHtml(child.id)}">
+                        Step in${grandChildrenCount > 0 ? ` (${grandChildrenCount})` : ''} →
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-edit-node="${escapeHtml(child.id)}">
+                        Edit
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-danger-outline"
+                      data-prune-node="${escapeHtml(child.id)}"
+                    >Prune</button>
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        ` : `
+          <div class="card">
+            <div class="card-body">
+              <p class="muted" style="margin:0 0 0.6rem;">
+                ${activeNode.depth >= 5
+                  ? 'You have reached Move 5 — the end of this conversation branch.'
+                  : allChildren.length === 0
+                    ? 'No next-move branches here yet.'
+                    : 'No branches match the selected likelihood filter.'}
+              </p>
+              <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+                ${activeNode.depth < 5 ? `
+                  <button type="button" class="btn btn-primary btn-sm" data-add-child="${escapeHtml(activeNode.id)}">
+                    + Add branch
+                  </button>
+                ` : ''}
+                ${activeNode.parentId ? `
+                  <button type="button" class="btn btn-secondary btn-sm" data-focus-node="${escapeHtml(activeNode.parentId)}">
+                    ← Step back
+                  </button>
+                ` : ''}
+                <button type="button" class="btn btn-ghost btn-sm" data-focus-node="${escapeHtml(plan.rootId)}">
+                  Jump to Move 0
+                </button>
+              </div>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderInspector(plan) {
+    const node = plan.nodes[selectedNodeId] || plan.nodes[focusNodeId] || plan.nodes[plan.rootId];
+    if (!node) return '';
+
+    const tactics = getTacticsList();
+    const tactic = getTacticSafe(node.tacticId);
+    const isRoot = node.id === plan.rootId;
+    const childCount = (node.childIds || []).filter((id) => Boolean(plan.nodes[id])).length;
+    const descCount = countDescendants(plan, node.id);
+
+    return `
+      <aside class="node-inspector" id="branch-editor-panel" aria-label="Branch editor">
+        <div class="editor-row-between" style="margin-bottom:0.65rem;">
+          <div>
+            <span class="badge">Move ${node.depth}</span>
+            <strong style="margin-left:0.35rem; font-size:0.95rem;">Branch Editor</strong>
+          </div>
+          ${viewMode === 'map' ? `
+            <button type="button" class="btn btn-ghost btn-sm" data-jump-focus="${escapeHtml(node.id)}">
+              Open in Focus Path
+            </button>
+          ` : ''}
+        </div>
+
+        <form class="editor-form" id="branch-editor-form" data-editor-node="${escapeHtml(node.id)}">
+          <div class="field">
+            <label class="field-label" for="editor-label">Branch name</label>
+            <input id="editor-label" name="label" class="input" type="text" maxlength="120" value="${escapeHtml(node.label)}" required>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="editor-line">Suggested line</label>
+            <textarea id="editor-line" name="line" class="input" rows="3" maxlength="800" required>${escapeHtml(node.line)}</textarea>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="editor-reason">Why it works</label>
+            <textarea id="editor-reason" name="reason" class="input" rows="2" maxlength="400">${escapeHtml(node.reason || '')}</textarea>
+          </div>
+
+          <div class="field">
+            <div class="editor-row-between">
+              <label class="field-label" for="editor-tactic">Tactic</label>
+              <button type="button" class="btn btn-ghost btn-sm" data-pick-tactic-modal="${escapeHtml(node.id)}" style="padding:0.1rem 0.45rem; font-size:0.75rem;">
+                Browse library
+              </button>
+            </div>
+            <select id="editor-tactic" name="tacticId" class="input">
+              ${tactics.map((t) => `
+                <option value="${escapeHtml(t.id)}" ${t.id === tactic.id ? 'selected' : ''}>
+                  ${escapeHtml(t.name)} (${escapeHtml(t.category)})
+                </option>
+              `).join('')}
+            </select>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Likelihood</span>
+            <div class="pill-group-compact" role="group" aria-label="Branch likelihood">
+              ${LIKELIHOODS.map((val) => `
+                <button
+                  type="button"
+                  class="pill-btn-sm ${node.likelihood === val ? 'is-selected' : ''}"
+                  data-set-likelihood="${val}"
+                  data-node-id="${escapeHtml(node.id)}"
+                >${escapeHtml(LIKELIHOOD_LABELS[val] || val)}</button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Risk level</span>
+            <div class="pill-group-compact" role="group" aria-label="Branch risk level">
+              ${RISK_LEVELS.map((val) => `
+                <button
+                  type="button"
+                  class="pill-btn-sm ${node.riskLevel === val ? 'is-selected' : ''}"
+                  data-set-risk="${val}"
+                  data-node-id="${escapeHtml(node.id)}"
+                >${escapeHtml(RISK_LABELS[val] || val)}</button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="editor-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
+            ${node.depth < 5 ? `
+              <button type="button" class="btn btn-secondary btn-sm" data-add-child="${escapeHtml(node.id)}">
+                + Add child
+              </button>
+            ` : ''}
+            ${childCount > 0 ? `
+              <button type="button" class="btn btn-secondary btn-sm" data-toggle-collapse="${escapeHtml(node.id)}">
+                ${node.collapsed ? `Expand (${descCount})` : 'Collapse'}
+              </button>
+            ` : ''}
+            ${!isRoot ? `
+              <button type="button" class="btn btn-sm btn-danger-outline" data-prune-node="${escapeHtml(node.id)}">
+                Prune${descCount > 0 ? ` (+${descCount})` : ''}
+              </button>
+            ` : ''}
+          </div>
+        </form>
+      </aside>
+    `;
+  }
+
+  function handleAddChild(parentId) {
+    const plan = store.getActivePlan();
+    const parent = plan?.nodes?.[parentId];
+    if (!plan || !parent || parent.depth >= 5) return;
+
+    const suggested = generateSuggestedChildNode(plan, parent, parent.tacticId);
+    const created = store.addChildBranch(parentId, suggested);
+    if (created) {
+      selectedNodeId = created.id;
+      notifyMutation(store.getActivePlan(), `Added "${created.label}"`);
+    }
+  }
+
+  function handlePrune(nodeId) {
+    const plan = store.getActivePlan();
+    const node = plan?.nodes?.[nodeId];
+    if (!plan || !node || nodeId === plan.rootId) return;
+
+    const fallbackId = node.parentId && plan.nodes[node.parentId] ? node.parentId : plan.rootId;
+    const removed = store.deleteBranch(nodeId);
+    if (removed) {
+      if (focusNodeId === nodeId || !store.getActivePlan()?.nodes?.[focusNodeId]) {
+        focusNodeId = fallbackId;
+      }
+      if (selectedNodeId === nodeId || !store.getActivePlan()?.nodes?.[selectedNodeId]) {
+        selectedNodeId = fallbackId;
+      }
+      notifyMutation(store.getActivePlan(), 'Branch pruned (Undo available)');
+    }
+  }
+
+  function bindEvents(plan, mainPathIds) {
+    rootEl.querySelector('#tree-plan-select')?.addEventListener('change', (event) => {
+      store.setActivePlan(event.target.value);
+    });
+
+    rootEl.querySelectorAll('[data-tree-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setMode(btn.dataset.treeMode);
+      });
+    });
+
+    rootEl.querySelectorAll('[data-likelihood-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        likelihoodFilter = btn.dataset.likelihoodFilter || 'all';
+        render();
+      });
+    });
+
+    rootEl.querySelector('[data-tree-undo]')?.addEventListener('click', () => {
+      if (store.undo()) {
+        notifyMutation(store.getActivePlan(), 'Undid last change');
+      }
+    });
+
+    rootEl.querySelectorAll('[data-focus-node]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        focusNode(btn.dataset.focusNode);
+      });
+    });
+
+    rootEl.querySelectorAll('[data-jump-focus]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        focusNode(btn.dataset.jumpFocus, { mode: 'focus' });
+      });
+    });
+
+    rootEl.querySelectorAll('[data-edit-node]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectedNodeId = btn.dataset.editNode;
+        render();
+        rootEl.querySelector('#editor-label')?.focus();
+      });
+    });
+
+    rootEl.querySelectorAll('[data-open-tactic]').forEach((btn) => {
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        tacticsModal?.open?.({ highlightId: btn.dataset.openTactic });
+      });
+    });
+
+    rootEl.querySelectorAll('[data-pick-tactic-modal]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nodeId = btn.dataset.pickTacticModal;
+        const active = store.getActivePlan();
+        const node = active?.nodes?.[nodeId];
+        tacticsModal?.open?.({
+          highlightId: node?.tacticId,
+          pickMode: true,
+          onPick: (tactic) => {
+            if (tactic?.id) {
+              store.updateNode(nodeId, { tacticId: tactic.id });
+              notifyMutation(store.getActivePlan(), `Tactic set to ${tactic.name}`);
+            }
+          },
+        });
+      });
+    });
+
+    rootEl.querySelectorAll('[data-toggle-collapse]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nodeId = btn.dataset.toggleCollapse;
+        const collapsed = store.toggleCollapse(nodeId);
+        notifyMutation(store.getActivePlan(), collapsed ? 'Branch collapsed' : 'Branch expanded');
+      });
+    });
+
+    rootEl.querySelectorAll('[data-cycle-likelihood]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nodeId = btn.dataset.cycleLikelihood;
+        const current = plan.nodes[nodeId]?.likelihood || 'neutral';
+        const next = NEXT_LIKELIHOOD[current] || 'likely';
+        store.setLikelihood(nodeId, next);
+        notifyMutation(store.getActivePlan(), `Marked ${LIKELIHOOD_LABELS[next]}`);
+      });
+    });
+
+    rootEl.querySelectorAll('[data-set-likelihood]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        store.setLikelihood(btn.dataset.nodeId, btn.dataset.setLikelihood);
+        notifyMutation(store.getActivePlan());
+      });
+    });
+
+    rootEl.querySelectorAll('[data-set-risk]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        store.updateNode(btn.dataset.nodeId, { riskLevel: btn.dataset.setRisk });
+        notifyMutation(store.getActivePlan());
+      });
+    });
+
+    rootEl.querySelectorAll('[data-add-child]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        handleAddChild(btn.dataset.addChild);
+      });
+    });
+
+    rootEl.querySelectorAll('[data-prune-node]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        handlePrune(btn.dataset.pruneNode);
+      });
+    });
+
+    const form = rootEl.querySelector('#branch-editor-form');
+    form?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const nodeId = form.dataset.editorNode;
+      const fd = new FormData(form);
+      store.updateNode(nodeId, {
+        label: String(fd.get('label') || ''),
+        line: String(fd.get('line') || ''),
+        reason: String(fd.get('reason') || ''),
+        tacticId: String(fd.get('tacticId') || ''),
+      });
+      notifyMutation(store.getActivePlan(), 'Move updated');
+    });
+
+    if (viewMode === 'map') {
+      const mapContainer = rootEl.querySelector('#tree-map-container');
+      renderTreeMap(
+        mapContainer,
+        plan,
+        {
+          selectedNodeId,
+          focusNodeId,
+          likelihoodFilter,
+          zoom: mapZoom,
+          mainPathIds,
+        },
+        {
+          onSelectNode: (nodeId) => {
+            selectedNodeId = nodeId;
+            focusNodeId = nodeId;
+            render();
+          },
+          onToggleCollapse: (nodeId) => {
+            const collapsed = store.toggleCollapse(nodeId);
+            notifyMutation(store.getActivePlan(), collapsed ? 'Branch collapsed' : 'Branch expanded');
+          },
+          onZoomChange: (nextZoom) => {
+            mapZoom = nextZoom;
+            render();
+          },
+          onOpenTactic: (tacticId) => {
+            tacticsModal?.open?.({ highlightId: tacticId });
+          },
+        }
+      );
+    }
   }
 
   function render() {
     const plan = store.getActivePlan();
-    if (!plan) {
+    if (!plan || !plan.rootId || !plan.nodes?.[plan.rootId]) {
       rootEl.innerHTML = `
         <div class="card">
           <div class="card-body">
-            <h2 class="section-title">No Active Plan</h2>
-            <p class="muted">Create a conversation plan in Setup first to inspect your 5-level move tree.</p>
-            <button type="button" class="btn btn-primary" data-app-action="new-plan" style="margin-top:0.75rem;">Go to Setup</button>
+            <h2 class="section-title">Move Tree</h2>
+            <p class="muted">No active conversation plan found. Create one in Setup to build your 5-level tree.</p>
           </div>
         </div>
       `;
       return;
     }
 
-    const selectedId = store.getSelectedNodeId(plan.id);
-    const collapsedSet = new Set(plan.collapsedNodeIds || []);
-    const allNodes = getAllNodes(plan);
-    const maxDepth = getMaxDepth(plan);
-    const isShared = plan.ownership?.source === 'shared';
+    resolveValidIds(plan);
+    const stats = computeTreeStats(plan);
+    const mainPathIds = new Set(getMainPath(plan).map((n) => n.id));
 
     rootEl.innerHTML = `
-      <div class="tree-toolbar">
-        <div>
-          <div class="tree-node-meta" style="margin-bottom:0.2rem;">
-            <span class="badge">${maxDepth} levels</span>
-            <span class="badge">${allNodes.length} moves</span>
-            <span class="badge">${escapeHtml(plan.setup.tone)}</span>
-            <span class="badge ${isShared ? 'tactic-tag' : ''}">
-              ${isShared ? `Shared by ${escapeHtml(plan.ownership?.receivedFromDeviceName || 'Partner')}` : 'Owned on this device'}
-            </span>
-          </div>
-          <h2 class="section-title" style="margin:0;">${escapeHtml(plan.setup.title)}</h2>
-          <p class="muted" style="font-size:0.82rem;">Goal: ${escapeHtml(plan.setup.goal)}</p>
-        </div>
-
-        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.45rem;">
-          <label class="field-label" for="tree-likelihood-filter" style="font-size:0.78rem;">Filter:</label>
-          <select id="tree-likelihood-filter" class="select" style="width:auto; padding:0.35rem 0.6rem; font-size:0.8rem;">
-            <option value="all" ${likelihoodFilter === 'all' ? 'selected' : ''}>All likelihoods</option>
-            <option value="possible" ${likelihoodFilter === 'possible' ? 'selected' : ''}>Possible &amp; Likely</option>
-            <option value="likely" ${likelihoodFilter === 'likely' ? 'selected' : ''}>Likely only</option>
-          </select>
-          <button type="button" class="btn btn-secondary btn-sm" id="tree-expand-all">Expand All</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="tree-collapse-deep">Collapse L4–5</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-app-action="undo" ${store.canUndo() ? '' : 'disabled'}>Undo</button>
-          <button type="button" class="btn btn-primary btn-sm" data-app-action="show-rehearsal">Rehearse →</button>
-        </div>
-      </div>
-
+      ${renderPlanHeader(plan, stats)}
+      ${renderToolbar()}
       <div class="tree-layout">
-        <div class="tree-canvas" aria-label="Branching conversation move tree">
-          ${renderNodeBranch(plan, plan.rootId, selectedId, collapsedSet)}
+        <div style="min-width:0;">
+          ${viewMode === 'focus'
+            ? renderFocusPath(plan, mainPathIds)
+            : '<div id="tree-map-container"></div>'}
         </div>
-
-        <aside class="node-inspector" aria-label="Branch Editor">
-          ${renderInspector(plan, selectedId)}
-        </aside>
+        ${renderInspector(plan)}
       </div>
     `;
 
-    bindEvents(plan, selectedId);
+    bindEvents(plan, mainPathIds);
   }
 
-  function bindEvents(plan, selectedId) {
-    rootEl.querySelector('#tree-likelihood-filter')?.addEventListener('change', (e) => {
-      likelihoodFilter = e.target.value;
-      render();
-    });
-
-    rootEl.querySelector('#tree-expand-all')?.addEventListener('click', () => {
-      store.setAllCollapsed(false);
-    });
-
-    rootEl.querySelector('#tree-collapse-deep')?.addEventListener('click', () => {
-      store.setAllCollapsed(true, 3);
-    });
-
-    rootEl.querySelectorAll('.tree-node-card[data-node-id]').forEach((card) => {
-      const selectCard = () => {
-        const id = card.dataset.nodeId;
-        if (id && id !== store.getSelectedNodeId(plan.id)) {
-          store.setSelectedNode(id);
-        }
-      };
-      card.addEventListener('click', (e) => {
-        if (e.target.closest('[data-open-tactic], [data-toggle-collapse]')) return;
-        selectCard();
-      });
-      card.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          selectCard();
-        }
-      });
-    });
-
-    rootEl.querySelectorAll('[data-select-node]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        store.setSelectedNode(btn.dataset.selectNode);
-      });
-    });
-
-    rootEl.querySelectorAll('[data-toggle-collapse]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        store.toggleCollapse(btn.dataset.toggleCollapse);
-      });
-    });
-
-    rootEl.querySelectorAll('[data-open-tactic]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        tacticsModal?.open(btn.dataset.openTactic);
-      });
-    });
-
-    const form = rootEl.querySelector('#node-inspector-form');
-    if (form) {
-      const nodeId = form.dataset.editingNode || selectedId;
-      const lineInput = form.querySelector('#inspector-line');
-      const reasonInput = form.querySelector('#inspector-reason');
-      const tacticSelect = form.querySelector('#inspector-tactic');
-      const likelihoodSelect = form.querySelector('#inspector-likelihood');
-      const riskSelect = form.querySelector('#inspector-risk');
-
-      let undoCapturedForEdit = false;
-
-      function applyLiveCardPreview() {
-        const card = rootEl.querySelector(`.tree-node-card[data-node-id="${CSS.escape(nodeId)}"]`);
-        if (!card) return;
-        const lineEl = card.querySelector('.tree-node-line');
-        const reasonEl = card.querySelector('.tree-node-reason');
-        if (lineEl && lineInput) lineEl.textContent = lineInput.value;
-        if (reasonEl && reasonInput) reasonEl.textContent = reasonInput.value;
-      }
-
-      const handleTyping = () => {
-        store.updateNode(
-          nodeId,
-          {
-            line: lineInput?.value ?? '',
-            reason: reasonInput?.value ?? '',
-          },
-          { recordUndo: !undoCapturedForEdit, silent: true },
-        );
-        undoCapturedForEdit = true;
-        applyLiveCardPreview();
-      };
-
-      lineInput?.addEventListener('input', handleTyping);
-      reasonInput?.addEventListener('input', handleTyping);
-
-      const commitSelectChange = () => {
-        store.updateNode(
-          nodeId,
-          {
-            line: lineInput?.value ?? '',
-            reason: reasonInput?.value ?? '',
-            tacticId: tacticSelect?.value,
-            likelihood: likelihoodSelect?.value,
-            risk: riskSelect?.value,
-          },
-          { recordUndo: !undoCapturedForEdit, silent: false },
-        );
-        undoCapturedForEdit = false;
-        onPlanMutated?.();
-      };
-
-      tacticSelect?.addEventListener('change', commitSelectChange);
-      likelihoodSelect?.addEventListener('change', commitSelectChange);
-      riskSelect?.addEventListener('change', commitSelectChange);
-
-      form.addEventListener('submit', (e) => {
-        e.preventDefault();
-        const trimmedLine = (lineInput?.value || '').trim();
-        if (!trimmedLine) {
-          onToast?.('Spoken line cannot be empty.', 'warn');
-          lineInput?.focus();
-          return;
-        }
-        store.updateNode(
-          nodeId,
-          {
-            line: trimmedLine,
-            reason: (reasonInput?.value || '').trim(),
-            tacticId: tacticSelect?.value,
-            likelihood: likelihoodSelect?.value,
-            risk: riskSelect?.value,
-          },
-          { recordUndo: !undoCapturedForEdit, silent: false },
-        );
-        undoCapturedForEdit = false;
-        onPlanMutated?.();
-        onToast?.('Branch changes saved.', 'success');
-      });
-
-      form.querySelector('#add-child-branch-btn')?.addEventListener('click', () => {
-        const added = store.addChildNode(nodeId);
-        if (added) {
-          onPlanMutated?.();
-          onToast?.(`Added new Move ${added.depth} branch.`, 'success');
-        }
-      });
-
-      form.querySelector('#prune-branch-btn')?.addEventListener('click', () => {
-        const ok = store.pruneNode(nodeId);
-        if (ok) {
-          onPlanMutated?.();
-          onToast?.('Branch pruned. Click Undo to restore.', 'info');
-        }
-      });
+  function destroy() {
+    unsubscribe?.();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('planner:focus-node', handleWindowFocusNode);
     }
   }
 
-  return { render };
+  render();
+
+  return {
+    render,
+    focusNode,
+    setMode,
+    destroy,
+  };
 }
