@@ -1,51 +1,150 @@
-import { STAKES_OPTIONS, TONE_OPTIONS, WORKED_PRESETS } from '../../shared/generator.js';
-import { computeRehearsalStats, escapeHtml, getAllNodes } from '../../shared/tree-utils.js';
+import {
+  STAKES_LEVELS,
+  TONES,
+  computeTreeStats,
+} from '../../shared/schema.js';
+import { SAMPLE_PRESETS } from '../../shared/seed.js';
+import { generateTreeFromSetup } from '../generator/tree-generator.js';
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatLabel(value) {
+  const str = String(value || '');
+  return str ? str.charAt(0).toUpperCase() + str.slice(1) : '';
+}
+
+function extractSetupFields(source = {}) {
+  const setup = source.setup && typeof source.setup === 'object' ? source.setup : source;
+  const rawObjections = Array.isArray(setup.objections)
+    ? setup.objections.map((item) => String(item ?? ''))
+    : [];
+  const objections = rawObjections.length >= 2
+    ? rawObjections
+    : [...rawObjections, ...Array(Math.max(0, 3 - rawObjections.length)).fill('')];
+
+  return {
+    title: String(setup.title ?? ''),
+    goal: String(setup.goal ?? ''),
+    counterpart: String(setup.counterpart ?? ''),
+    context: String(setup.context ?? ''),
+    tone: TONES.includes(setup.tone) ? setup.tone : TONES[0],
+    stakes: STAKES_LEVELS.includes(setup.stakes) ? setup.stakes : STAKES_LEVELS[1],
+    stakesNote: String(setup.stakesNote ?? ''),
+    objections,
+  };
+}
 
 export function initSetupView({ rootEl, store, onTreeGenerated, onToast }) {
-  const draft = {
-    title: '',
-    goal: '',
-    counterpart: '',
-    tone: 'Collaborative',
-    stakes: 'High',
-    objections: ['', ''],
-  };
+  if (!rootEl) throw new TypeError('initSetupView requires rootEl');
+
+  const initialPlan = store.getActivePlan();
+  let loadedPlanId = initialPlan?.id || null;
+  let draft = initialPlan
+    ? extractSetupFields(initialPlan)
+    : {
+        title: '',
+        goal: '',
+        counterpart: '',
+        context: '',
+        tone: TONES[0],
+        stakes: STAKES_LEVELS[1],
+        stakesNote: '',
+        objections: ['', '', ''],
+      };
 
   function syncDraftFromDom() {
     const titleEl = rootEl.querySelector('#setup-title');
     const goalEl = rootEl.querySelector('#setup-goal');
     const counterpartEl = rootEl.querySelector('#setup-counterpart');
+    const contextEl = rootEl.querySelector('#setup-context');
+    const stakesNoteEl = rootEl.querySelector('#setup-stakes-note');
+
     if (titleEl) draft.title = titleEl.value;
     if (goalEl) draft.goal = goalEl.value;
     if (counterpartEl) draft.counterpart = counterpartEl.value;
-    const objInputs = [...rootEl.querySelectorAll('[data-objection-index]')];
-    if (objInputs.length) {
-      draft.objections = objInputs.map((el) => el.value);
+    if (contextEl) draft.context = contextEl.value;
+    if (stakesNoteEl) draft.stakesNote = stakesNoteEl.value;
+
+    const objectionInputs = [...rootEl.querySelectorAll('[data-objection-index]')];
+    if (objectionInputs.length > 0) {
+      draft.objections = objectionInputs.map((input) => input.value);
     }
   }
 
-  function loadPresetIntoDraft(preset) {
-    draft.title = preset.title;
-    draft.goal = preset.goal;
-    draft.counterpart = preset.counterpart;
-    draft.tone = preset.tone;
-    draft.stakes = preset.stakes;
-    draft.objections = [...preset.objections];
+  function loadPlanIntoDraft(plan) {
+    if (!plan) return;
+    loadedPlanId = plan.id;
+    draft = extractSetupFields(plan);
+  }
+
+  function clearDraftForNewPlan() {
+    loadedPlanId = null;
+    draft = {
+      title: '',
+      goal: '',
+      counterpart: '',
+      context: '',
+      tone: TONES[0],
+      stakes: STAKES_LEVELS[1],
+      stakesNote: '',
+      objections: ['', '', ''],
+    };
+  }
+
+  function handleBuildTree() {
+    syncDraftFromDom();
+    const goal = draft.goal.trim();
+    if (!goal) {
+      onToast?.('Please enter your conversation goal before building the tree.', 'error');
+      rootEl.querySelector('#setup-goal')?.focus();
+      return;
+    }
+
+    const cleanedObjections = draft.objections.map((item) => item.trim()).filter(Boolean);
+    const setupInput = {
+      title: draft.title.trim() || `${goal.slice(0, 48)}${goal.length > 48 ? '…' : ''}`,
+      goal,
+      counterpart: draft.counterpart.trim() || 'Counterpart',
+      context: draft.context.trim(),
+      tone: draft.tone,
+      stakes: draft.stakes,
+      stakesNote: draft.stakesNote.trim(),
+      objections: cleanedObjections,
+    };
+
+    const generatedPlan = generateTreeFromSetup(setupInput);
+    const savedPlan = store.createPlan(generatedPlan);
+    loadPlanIntoDraft(savedPlan);
+    onToast?.(`Built 5-level move tree for “${savedPlan.setup.title}”.`, 'success');
+    onTreeGenerated?.(savedPlan);
   }
 
   function render() {
     const state = store.getState();
-    const plans = store.getPlans();
+    const plans = Object.values(state.plans || {});
     const activePlan = store.getActivePlan();
+    const presets = Array.isArray(SAMPLE_PRESETS) ? SAMPLE_PRESETS : [];
+
+    if (activePlan && loadedPlanId !== activePlan.id && !rootEl.querySelector('#setup-form')) {
+      loadPlanIntoDraft(activePlan);
+    }
 
     rootEl.innerHTML = `
       <div class="two-col-grid">
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="section-title">Build Your 5-Move Conversation Plan</h2>
-              <p class="muted">Enter your goal and expected pushback to map 5 alternating levels (31 moves) locally on your device.</p>
+              <h2 class="section-title">Conversation Setup</h2>
+              <p class="muted">Define your goal, counterpart, tone, stakes, and expected objections to build a 5-level branching move tree.</p>
             </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="setup-new-draft-btn">New Blank Form</button>
           </div>
           <div class="card-body">
             <form id="setup-form" class="form-grid" novalidate>
@@ -57,7 +156,7 @@ export function initSetupView({ rootEl, store, onTreeGenerated, onToast }) {
                   class="input"
                   type="text"
                   maxlength="120"
-                  placeholder="e.g., Q4 Salary & Promotion Conversation"
+                  placeholder="e.g., Annual Retainer Renewal"
                   value="${escapeHtml(draft.title)}"
                 >
               </div>
@@ -70,89 +169,118 @@ export function initSetupView({ rootEl, store, onTreeGenerated, onToast }) {
                   class="textarea"
                   rows="3"
                   required
-                  placeholder="What concrete outcome do you want? e.g., Agree on a 10% raise or a written 60-day promotion plan"
+                  placeholder="What concrete outcome do you want? e.g., Renew the annual agreement at a 12% higher rate with quarterly check-ins"
                 >${escapeHtml(draft.goal)}</textarea>
-                <span class="field-hint">Specific, measurable goals produce sharper opening and closing moves.</span>
+                <span class="field-hint">Specific outcomes produce sharper opening anchors and closing moves.</span>
               </div>
 
               <div class="field">
-                <label class="field-label" for="setup-counterpart">Counterpart / Audience</label>
+                <label class="field-label" for="setup-counterpart">Counterpart (Role &amp; Relationship)</label>
                 <input
                   id="setup-counterpart"
                   name="counterpart"
                   class="input"
                   type="text"
                   maxlength="120"
-                  placeholder="e.g., Engineering Manager, VP of Sales, Landlord, Client"
+                  placeholder="e.g., Operations Director (2-year client), Hiring Manager, Landlord"
                   value="${escapeHtml(draft.counterpart)}"
                 >
               </div>
 
               <div class="field">
-                <span class="field-label" id="setup-tone-label">Conversation Tone</span>
+                <label class="field-label" for="setup-context">Context</label>
+                <textarea
+                  id="setup-context"
+                  name="context"
+                  class="textarea"
+                  rows="2"
+                  placeholder="A few lines of background: prior commitments, constraints, or leverage."
+                >${escapeHtml(draft.context)}</textarea>
+              </div>
+
+              <div class="field">
+                <span class="field-label" id="setup-tone-label">Tone</span>
                 <div class="pill-group" role="group" aria-labelledby="setup-tone-label">
-                  ${TONE_OPTIONS.map((tone) => `
+                  ${TONES.map((tone) => `
                     <button
                       type="button"
                       class="pill-option ${draft.tone === tone ? 'is-selected' : ''}"
                       data-tone-option="${escapeHtml(tone)}"
                       aria-pressed="${draft.tone === tone ? 'true' : 'false'}"
-                    >${escapeHtml(tone)}</button>
+                    >${escapeHtml(formatLabel(tone))}</button>
                   `).join('')}
                 </div>
               </div>
 
               <div class="field">
-                <span class="field-label" id="setup-stakes-label">Stakes Level</span>
+                <span class="field-label" id="setup-stakes-label">Stakes</span>
                 <div class="pill-group" role="group" aria-labelledby="setup-stakes-label">
-                  ${STAKES_OPTIONS.map((stakes) => `
+                  ${STAKES_LEVELS.map((stakes) => `
                     <button
                       type="button"
                       class="pill-option ${draft.stakes === stakes ? 'is-selected' : ''}"
                       data-stakes-option="${escapeHtml(stakes)}"
                       aria-pressed="${draft.stakes === stakes ? 'true' : 'false'}"
-                    >${escapeHtml(stakes)} Stakes</button>
+                    >${escapeHtml(formatLabel(stakes))}</button>
                   `).join('')}
                 </div>
               </div>
 
               <div class="field">
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem;">
-                  <label class="field-label" for="setup-obj-0">Expected Objections</label>
-                  ${draft.objections.length < 5 ? `
-                    <button type="button" class="btn btn-ghost btn-sm" id="add-objection-btn">+ Add Objection</button>
-                  ` : ''}
+                <label class="field-label" for="setup-stakes-note">Stakes Note / Walk-Away Line (Optional)</label>
+                <input
+                  id="setup-stakes-note"
+                  name="stakesNote"
+                  class="input"
+                  type="text"
+                  maxlength="200"
+                  placeholder="e.g., Walk away below $4,500/mo or without a 60-day review"
+                  value="${escapeHtml(draft.stakesNote)}"
+                >
+              </div>
+
+              <div class="field">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
+                  <label class="field-label" style="margin:0;">Expected Objections &amp; Counterarguments</label>
+                  <button type="button" class="btn btn-secondary btn-sm" id="add-objection-btn">+ Add Objection</button>
                 </div>
-                <span class="field-hint">List the toughest pushbacks you expect. Each shapes a full branch of counter-moves.</span>
-                <div class="objection-list">
-                  ${draft.objections.map((obj, idx) => `
+                <div class="objection-list" id="setup-objections-list">
+                  ${draft.objections.map((objection, index) => `
                     <div class="objection-row">
                       <input
-                        id="setup-obj-${idx}"
-                        name="objection-${idx}"
-                        class="input"
                         type="text"
-                        maxlength="220"
-                        data-objection-index="${idx}"
-                        aria-label="Expected Objection ${idx + 1}"
-                        placeholder="${idx === 0 ? 'e.g., Budget is frozen until next quarter' : 'e.g., We need more proof before changing scope'}"
-                        value="${escapeHtml(obj)}"
+                        class="input"
+                        data-objection-index="${index}"
+                        aria-label="Objection ${index + 1}"
+                        placeholder="Objection ${index + 1} (e.g., Budget is frozen this quarter)"
+                        value="${escapeHtml(objection)}"
                       >
-                      ${draft.objections.length > 1 ? `
-                        <button type="button" class="icon-btn" data-remove-objection="${idx}" aria-label="Remove objection ${idx + 1}">✕</button>
-                      ` : ''}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        data-remove-objection="${index}"
+                        aria-label="Remove objection ${index + 1}"
+                        ${draft.objections.length <= 1 ? 'disabled' : ''}
+                      >Remove</button>
                     </div>
                   `).join('')}
                 </div>
+                <span class="field-hint">Each objection becomes a full branch 5 moves deep with at least two counter-paths.</span>
               </div>
 
-              <div style="display:flex; flex-wrap:wrap; gap:0.65rem; padding-top:0.25rem;">
-                <button type="submit" class="btn btn-primary" id="generate-tree-btn">
-                  Generate 5-Move Tree
+              <div class="consent-box" role="note" aria-label="Honesty and privacy notice">
+                <strong>Grounded &amp; private:</strong> Suggested moves are built locally from your inputs and the built-in tactics library — this tool does not claim to predict real human behavior. Plans stay on your device unless you share them.
+              </div>
+
+              <div style="display:flex; gap:0.65rem; flex-wrap:wrap; align-items:center;">
+                <button type="submit" class="btn btn-primary" id="build-tree-btn">
+                  Build 5-Move Tree
                 </button>
-                <button type="button" class="btn btn-secondary" id="reset-setup-btn">
-                  Clear Form
-                </button>
+                ${activePlan ? `
+                  <button type="button" class="btn btn-secondary" id="open-active-tree-btn">
+                    Open Current Tree
+                  </button>
+                ` : ''}
               </div>
             </form>
           </div>
@@ -162,26 +290,44 @@ export function initSetupView({ rootEl, store, onTreeGenerated, onToast }) {
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="section-title">Worked Sample Scenarios</h2>
-                <p class="muted">Explore a realistic 5-level plan immediately or customize a template.</p>
+                <h2 class="section-title">Saved Plans (${plans.length})</h2>
+                <p class="muted">Switch between named plans, duplicate, or reset the sample scenario.</p>
               </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="reset-sample-btn">Reset Sample</button>
             </div>
             <div class="card-body">
               <div class="preset-list">
-                ${WORKED_PRESETS.map((preset) => `
-                  <div class="preset-card">
-                    <div class="tree-node-meta">
-                      <span class="badge">${escapeHtml(preset.tone)}</span>
-                      <span class="badge ${preset.stakes === 'High' ? 'risk-high' : 'risk-medium'}">${escapeHtml(preset.stakes)} Stakes</span>
+                ${plans.map((plan) => {
+                  const isActive = activePlan?.id === plan.id;
+                  const stats = computeTreeStats(plan);
+                  return `
+                    <div class="preset-card ${isActive ? 'is-active' : ''}" data-plan-card="${escapeHtml(plan.id)}">
+                      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem;">
+                        <div>
+                          <strong style="display:block; font-size:0.95rem;">${escapeHtml(plan.setup?.title || 'Untitled Plan')}</strong>
+                          <span class="muted" style="font-size:0.82rem;">
+                            ${stats.totalNodes} moves · ${stats.maxLevel} levels · ${stats.readinessPct}% rehearsed
+                          </span>
+                        </div>
+                        <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+                          ${isActive ? '<span class="badge speaker-badge speaker-me">Active</span>' : ''}
+                          ${plan.sharedFrom ? `<span class="badge tactic-tag">From ${escapeHtml(plan.sharedFrom)}</span>` : ''}
+                        </div>
+                      </div>
+                      <div style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-top:0.65rem;">
+                        <button type="button" class="btn btn-secondary btn-sm" data-switch-plan="${escapeHtml(plan.id)}">
+                          ${isActive ? 'Load into Form' : 'Switch & Load'}
+                        </button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-duplicate-plan="${escapeHtml(plan.id)}">
+                          Duplicate
+                        </button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-delete-plan="${escapeHtml(plan.id)}">
+                          Delete
+                        </button>
+                      </div>
                     </div>
-                    <strong style="font-size:0.92rem;">${escapeHtml(preset.title)}</strong>
-                    <p class="muted" style="font-size:0.8rem;">${escapeHtml(preset.goal)}</p>
-                    <div style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-top:0.25rem;">
-                      <button type="button" class="btn btn-primary btn-sm" data-run-preset="${escapeHtml(preset.id)}">Use &amp; Generate</button>
-                      <button type="button" class="btn btn-secondary btn-sm" data-fill-preset="${escapeHtml(preset.id)}">Load into Form</button>
-                    </div>
-                  </div>
-                `).join('')}
+                  `;
+                }).join('')}
               </div>
             </div>
           </div>
@@ -189,35 +335,23 @@ export function initSetupView({ rootEl, store, onTreeGenerated, onToast }) {
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="section-title">Saved Plans (${plans.length})</h2>
-                <p class="muted">Stored offline on ${escapeHtml(state.deviceName)}.</p>
+                <h2 class="section-title">Starter Presets</h2>
+                <p class="muted">Load a worked scenario into the form to customize or build right away.</p>
               </div>
             </div>
             <div class="card-body">
               <div class="preset-list">
-                ${plans.map((plan) => {
-                  const stats = computeRehearsalStats(plan);
-                  const nodeCount = getAllNodes(plan).length;
-                  const isActive = activePlan && activePlan.id === plan.id;
-                  const isShared = plan.ownership?.source === 'shared';
+                ${presets.map((preset, index) => {
+                  const s = extractSetupFields(preset);
                   return `
-                    <div class="preset-card ${isActive ? 'is-active-plan' : ''}">
-                      <div class="tree-node-meta">
-                        ${isActive ? '<span class="badge speaker-badge speaker-me">Active</span>' : ''}
-                        <span class="badge">${nodeCount} moves</span>
-                        <span class="badge">${stats.readinessScore}% ready</span>
-                        <span class="badge ${isShared ? 'tactic-tag' : ''}">
-                          ${isShared ? `Shared from ${escapeHtml(plan.ownership?.receivedFromDeviceName || 'Peer')}` : 'Local'}
-                        </span>
-                      </div>
-                      <strong style="font-size:0.9rem;">${escapeHtml(plan.setup.title)}</strong>
-                      <p class="muted" style="font-size:0.78rem;">With ${escapeHtml(plan.setup.counterpart)} · ${escapeHtml(plan.setup.tone)}</p>
-                      <div style="display:flex; gap:0.4rem; flex-wrap:wrap; margin-top:0.25rem;">
-                        <button type="button" class="btn btn-secondary btn-sm" data-open-plan="${escapeHtml(plan.id)}">Open Tree</button>
-                        <button type="button" class="btn btn-ghost btn-sm" data-dup-plan="${escapeHtml(plan.id)}">Duplicate</button>
-                        ${plans.length > 1 ? `
-                          <button type="button" class="btn btn-danger btn-sm" data-del-plan="${escapeHtml(plan.id)}">Delete</button>
-                        ` : ''}
+                    <div class="preset-card">
+                      <strong style="display:block; font-size:0.95rem;">${escapeHtml(s.title || `Preset ${index + 1}`)}</strong>
+                      <p class="muted" style="font-size:0.82rem; margin:0.25rem 0 0.6rem;">${escapeHtml(s.goal)}</p>
+                      <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
+                        <span class="badge">${escapeHtml(formatLabel(s.tone))} · ${escapeHtml(formatLabel(s.stakes))}</span>
+                        <button type="button" class="btn btn-secondary btn-sm" data-load-preset="${index}">
+                          Use Preset
+                        </button>
                       </div>
                     </div>
                   `;
@@ -229,62 +363,42 @@ export function initSetupView({ rootEl, store, onTreeGenerated, onToast }) {
       </div>
     `;
 
-    bindEvents();
+    bindEvents(presets);
   }
 
-  function bindEvents() {
+  function bindEvents(presets) {
     const form = rootEl.querySelector('#setup-form');
-    form?.addEventListener('input', syncDraftFromDom);
-
-    form?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      syncDraftFromDom();
-      const goal = draft.goal.trim();
-      if (!goal) {
-        onToast?.('Please enter your conversation goal before generating a tree.', 'warn');
-        rootEl.querySelector('#setup-goal')?.focus();
-        return;
-      }
-      const plan = store.createAndActivatePlan({
-        title: draft.title.trim(),
-        goal,
-        counterpart: draft.counterpart.trim() || 'Counterpart',
-        tone: draft.tone,
-        stakes: draft.stakes,
-        objections: draft.objections.map((o) => o.trim()).filter(Boolean),
-      });
-      onToast?.(`Generated 5-level tree for “${plan.setup.title}”.`, 'success');
-      onTreeGenerated?.(plan);
+    form?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      handleBuildTree();
     });
 
-    rootEl.querySelector('#reset-setup-btn')?.addEventListener('click', () => {
-      draft.title = '';
-      draft.goal = '';
-      draft.counterpart = '';
-      draft.tone = 'Collaborative';
-      draft.stakes = 'Medium';
-      draft.objections = ['', ''];
+    rootEl.querySelector('#setup-new-draft-btn')?.addEventListener('click', () => {
+      clearDraftForNewPlan();
       render();
-      rootEl.querySelector('#setup-goal')?.focus();
+      rootEl.querySelector('#setup-title')?.focus();
+    });
+
+    rootEl.querySelector('#open-active-tree-btn')?.addEventListener('click', () => {
+      const activePlan = store.getActivePlan();
+      if (activePlan) onTreeGenerated?.(activePlan);
     });
 
     rootEl.querySelector('#add-objection-btn')?.addEventListener('click', () => {
       syncDraftFromDom();
-      if (draft.objections.length < 5) {
-        draft.objections.push('');
-        render();
-        rootEl.querySelector(`#setup-obj-${draft.objections.length - 1}`)?.focus();
-      }
+      draft.objections.push('');
+      render();
+      const inputs = rootEl.querySelectorAll('[data-objection-index]');
+      inputs[inputs.length - 1]?.focus();
     });
 
     rootEl.querySelectorAll('[data-remove-objection]').forEach((btn) => {
       btn.addEventListener('click', () => {
         syncDraftFromDom();
-        const idx = Number(btn.dataset.removeObjection);
-        if (draft.objections.length > 1) {
-          draft.objections.splice(idx, 1);
-          render();
-        }
+        const index = Number(btn.dataset.removeObjection);
+        if (draft.objections.length <= 1) return;
+        draft.objections.splice(index, 1);
+        render();
       });
     });
 
@@ -304,46 +418,56 @@ export function initSetupView({ rootEl, store, onTreeGenerated, onToast }) {
       });
     });
 
-    rootEl.querySelectorAll('[data-fill-preset]').forEach((btn) => {
+    rootEl.querySelectorAll('[data-switch-plan]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const preset = WORKED_PRESETS.find((p) => p.id === btn.dataset.fillPreset);
+        const planId = btn.dataset.switchPlan;
+        const plan = store.setActivePlan(planId);
+        if (plan) {
+          loadPlanIntoDraft(plan);
+          render();
+          onToast?.(`Loaded “${plan.setup?.title || 'Untitled Plan'}”.`, 'info');
+        }
+      });
+    });
+
+    rootEl.querySelectorAll('[data-duplicate-plan]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const copy = store.duplicatePlan(btn.dataset.duplicatePlan);
+        if (copy) {
+          loadPlanIntoDraft(copy);
+          render();
+          onToast?.(`Duplicated as “${copy.setup?.title || 'Plan Copy'}”.`, 'success');
+        }
+      });
+    });
+
+    rootEl.querySelectorAll('[data-delete-plan]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const planId = btn.dataset.deletePlan;
+        if (store.deletePlan(planId)) {
+          const nextActive = store.getActivePlan();
+          if (nextActive) loadPlanIntoDraft(nextActive);
+          render();
+          onToast?.('Plan deleted.', 'info');
+        }
+      });
+    });
+
+    rootEl.querySelector('#reset-sample-btn')?.addEventListener('click', () => {
+      const sample = store.resetToSample();
+      loadPlanIntoDraft(sample);
+      render();
+      onToast?.('Sample plan restored.', 'info');
+    });
+
+    rootEl.querySelectorAll('[data-load-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = presets[Number(btn.dataset.loadPreset)];
         if (!preset) return;
-        loadPresetIntoDraft(preset);
+        loadedPlanId = null;
+        draft = extractSetupFields(preset);
         render();
-        onToast?.(`Loaded “${preset.title}” into Setup. Edit or click Generate.`, 'info');
-      });
-    });
-
-    rootEl.querySelectorAll('[data-run-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const preset = WORKED_PRESETS.find((p) => p.id === btn.dataset.runPreset);
-        if (!preset) return;
-        loadPresetIntoDraft(preset);
-        const plan = store.createAndActivatePlan(preset);
-        onToast?.(`Generated worked sample “${plan.setup.title}”.`, 'success');
-        onTreeGenerated?.(plan);
-      });
-    });
-
-    rootEl.querySelectorAll('[data-open-plan]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const planId = btn.dataset.openPlan;
-        store.setActivePlan(planId);
-        onTreeGenerated?.(planId);
-      });
-    });
-
-    rootEl.querySelectorAll('[data-dup-plan]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const copy = store.duplicatePlan(btn.dataset.dupPlan);
-        if (copy) onToast?.(`Created local copy “${copy.setup.title}”.`, 'success');
-      });
-    });
-
-    rootEl.querySelectorAll('[data-del-plan]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const ok = store.deletePlan(btn.dataset.delPlan);
-        if (ok) onToast?.('Plan deleted. Press Undo to restore.', 'info');
+        onToast?.(`Loaded preset “${draft.title}” into form.`, 'info');
       });
     });
   }
