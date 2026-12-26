@@ -1,417 +1,121 @@
 import { getTacticById } from '../../shared/tactics.js';
-import {
-  computeRehearsalStats,
-  escapeHtml,
-  getChildren,
-  getNode,
-  getNodePath,
-  LIKELIHOOD_LABELS,
-  RISK_LABELS,
-  scoreNodePriority,
-  scoreObjectionRisk,
-} from '../../shared/tree-utils.js';
+import { escapeHtml, LIKELIHOOD_LABELS, RISK_LABELS, scoreNodePriority, scoreObjectionRisk } from '../../shared/tree-utils.js';
+
+const childrenOf = (plan, node) => (node?.childIds || node?.children || []).map((id) => plan.nodes?.[id]).filter(Boolean);
+const riskOf = (node) => node?.riskLevel || node?.risk || 'medium';
 
 export function initRehearseView({ rootEl, store, onJumpToNode, onRehearsalStep, onToast }) {
-  let sessionPlanId = null;
-  let historyIds = [];
+  let planId = null;
+  let pathIds = [];
   let autoCounterpart = true;
-  let completed = false;
-  let remoteBanner = null;
+  let showHints = true;
+  let complete = false;
 
-  window.addEventListener('planner:remote-rehearsal', (event) => {
-    const step = event.detail;
+  function getStats(plan) {
+    const nodes = Object.values(plan?.nodes || {});
+    const visited = new Set(nodes.filter((n) => (n.rehearsedCount || 0) > 0).map((n) => n.id));
+    const objections = nodes.filter((n) => n.speaker === 'them');
+    const unanswered = objections.filter((n) => !childrenOf(plan, n).some((c) => visited.has(c.id)))
+      .sort((a, b) => scoreObjectionRisk(b) - scoreObjectionRisk(a));
+    const leaves = nodes.filter((n) => !childrenOf(plan, n).length);
+    const completeLeaves = leaves.filter((n) => (n.rehearsedCount || 0) > 0).length;
+    const visitedNodes = visited.size;
+    const coverage = nodes.length ? Math.round(visitedNodes / nodes.length * 100) : 0;
+    return { totalNodes: nodes.length, visitedNodes, totalObjections: objections.length,
+      practicedObjections: objections.length - unanswered.length, objectionCoveragePct: objections.length ? Math.round((objections.length - unanswered.length) / objections.length * 100) : 0,
+      totalLeaves: leaves.length, completedLeaves: completeLeaves, readinessScore: coverage,
+      riskiestUnanswered: unanswered[0] || null, highestRiskOverall: objections.sort((a, b) => scoreObjectionRisk(b) - scoreObjectionRisk(a))[0] || null };
+  }
+  function pickCounterpart(plan, parent, preferFresh = true) {
+    const stats = getStats(plan);
+    const unrehearsed = Object.values(plan.nodes || {}).filter((n) => (n.rehearsedCount || 0) === 0 && n.id !== plan.rootId)
+      .sort((a, b) => scoreNodePriority(b) - scoreNodePriority(a)).slice(0, 4);
+    return childrenOf(plan, parent).sort((a, b) => {
+      const fresh = preferFresh ? Number((b.rehearsedCount || 0) === 0) - Number((a.rehearsedCount || 0) === 0) : 0;
+      return fresh || scoreObjectionRisk(b) - scoreObjectionRisk(a);
+    })[0] || null;
+  }
+  function visit(ids) { ids.forEach((id) => store.recordRehearsalVisit(id)); }
+  function begin(targetId = null) {
     const plan = store.getActivePlan();
-    if (!step || !plan || step.planId !== plan.id) return;
-    const node = getNode(plan, step.nodeId);
-    if (!node) return;
-    remoteBanner = {
-      senderName: step.senderName || 'Partner',
-      moveDepth: node.depth,
-      line: node.line,
-      completed: Boolean(step.completed),
-      at: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    };
-    render();
-  });
-
-  function pickNextCounterpartNode(plan, parentId, preferUnvisited = true) {
-    const children = getChildren(plan, parentId);
-    if (!children.length) return null;
-    const stats = computeRehearsalStats(plan);
-    const ranked = children.slice().sort((a, b) => {
-      if (preferUnvisited) {
-        const aUnanswered = stats.answeredObjectionIds.has(a.id) ? 0 : 1;
-        const bUnanswered = stats.answeredObjectionIds.has(b.id) ? 0 : 1;
-        if (aUnanswered !== bUnanswered) return bUnanswered - aUnanswered;
-      }
-      return scoreObjectionRisk(b) - scoreObjectionRisk(a);
-    });
-    return ranked[0];
-  }
-
-  function startSession(plan, { targetNodeId = null, preferUnvisited = true } = {}) {
     if (!plan) return;
-    sessionPlanId = plan.id;
-    completed = false;
-
-    if (targetNodeId && plan.nodes[targetNodeId]) {
-      const path = getNodePath(plan, targetNodeId);
-      historyIds = path.map((n) => n.id);
-      const last = path[path.length - 1];
-      if (last && last.speaker === 'me' && last.children?.length && autoCounterpart) {
-        const nextThem = pickNextCounterpartNode(plan, last.id, preferUnvisited);
-        if (nextThem) historyIds.push(nextThem.id);
+    planId = plan.id;
+    complete = false;
+    if (targetId && plan.nodes[targetId]) {
+      const chain = [];
+      let n = plan.nodes[targetId];
+      while (n) { chain.unshift(n); n = n.parentId ? plan.nodes[n.parentId] : null; }
+      pathIds = chain.map((x) => x.id);
+      const last = chain.at(-1);
+      if (autoCounterpart && last?.speaker === 'me') {
+        const reply = pickCounterpart(plan, last);
+        if (reply) pathIds.push(reply.id);
       }
-      store.recordRehearsalVisit(historyIds, null);
-      return;
+    } else {
+      pathIds = [plan.rootId];
+      const reply = autoCounterpart ? pickCounterpart(plan, plan.nodes[plan.rootId]) : null;
+      if (reply) pathIds.push(reply.id);
     }
-
-    historyIds = [plan.rootId];
-    if (autoCounterpart) {
-      const firstObj = pickNextCounterpartNode(plan, plan.rootId, preferUnvisited);
-      if (firstObj) historyIds.push(firstObj.id);
-    }
-    store.recordRehearsalVisit(historyIds, null);
+    visit(pathIds);
   }
-
-  function ensureSession(plan) {
+  function currentPlan() { return store.getActivePlan(); }
+  function ensure(plan) {
     if (!plan) return;
-    const valid = sessionPlanId === plan.id
-      && historyIds.length > 0
-      && historyIds.every((id) => Boolean(plan.nodes[id]));
-    if (!valid) {
-      startSession(plan, { preferUnvisited: true });
-    }
+    if (planId !== plan.id || !pathIds.length || pathIds.some((id) => !plan.nodes[id])) begin();
   }
-
-  function advanceWithChoice(plan, choiceId) {
-    const chosen = getNode(plan, choiceId);
+  function choose(nodeId) {
+    const plan = currentPlan();
+    const chosen = plan?.nodes?.[nodeId];
     if (!chosen) return;
-
-    historyIds.push(chosen.id);
-
-    let finishedLeafId = null;
-    const nextChildren = getChildren(plan, chosen.id);
-
-    if (chosen.speaker === 'me') {
-      if (nextChildren.length === 0) {
-        completed = true;
-        finishedLeafId = chosen.id;
-      } else if (autoCounterpart) {
-        const counterpartReply = pickNextCounterpartNode(plan, chosen.id, true);
-        if (counterpartReply) {
-          historyIds.push(counterpartReply.id);
-          if (!counterpartReply.children?.length) {
-            completed = true;
-            finishedLeafId = counterpartReply.id;
-          }
-        }
-      }
-    } else if (nextChildren.length === 0) {
-      completed = true;
-      finishedLeafId = chosen.id;
+    pathIds.push(chosen.id);
+    const children = childrenOf(plan, chosen);
+    if (!children.length) complete = true;
+    else if (autoCounterpart && chosen.speaker === 'me') {
+      const reply = pickCounterpart(plan, chosen);
+      if (reply) { pathIds.push(reply.id); if (!childrenOf(plan, reply).length) complete = true; }
     }
-
-    store.recordRehearsalVisit(historyIds, finishedLeafId);
-
-    onRehearsalStep?.({
-      planId: plan.id,
-      nodeId: historyIds[historyIds.length - 1],
-      pathIds: [...historyIds],
-      completed,
-      updatedAt: new Date().toISOString(),
-    });
-
-    if (completed) {
-      onToast?.('Rehearsal complete! Readiness stats updated.', 'success');
-    }
+    visit(pathIds.slice(- (chosen.speaker === 'me' && autoCounterpart ? 2 : 1)));
+    const tail = pathIds.at(-1);
+    onRehearsalStep?.({ planId: plan.id, nodeId: tail, pathIds: [...pathIds], completed: complete, updatedAt: new Date().toISOString() });
+    render();
+    if (complete) onToast?.('Rehearsal complete. Readiness summary updated.', 'success');
   }
-
-  function switchLastCounterpartBranch(plan, altNodeId) {
-    if (historyIds.length < 2) return;
-    const lastNode = getNode(plan, historyIds[historyIds.length - 1]);
-    if (!lastNode || lastNode.speaker !== 'them') return;
-    if (!plan.nodes[altNodeId]) return;
-    historyIds[historyIds.length - 1] = altNodeId;
-    completed = false;
-    store.recordRehearsalVisit(historyIds, null);
-  }
-
   function render() {
-    const plan = store.getActivePlan();
+    const plan = currentPlan();
     if (!plan) {
-      rootEl.innerHTML = `
-        <div class="card">
-          <div class="card-body">
-            <h2 class="section-title">No Active Plan to Rehearse</h2>
-            <p class="muted">Create a plan in Setup first to practice your moves and track readiness.</p>
-            <button type="button" class="btn btn-primary" data-app-action="new-plan" style="margin-top:0.75rem;">Go to Setup</button>
-          </div>
-        </div>
-      `;
+      rootEl.innerHTML = '<div class="card"><div class="card-body"><h2 class="section-title">No plan to rehearse</h2><p class="muted">Create a plan in Setup to begin practicing.</p></div></div>';
       return;
     }
-
-    ensureSession(plan);
-    const stats = computeRehearsalStats(plan);
-    const transcript = historyIds.map((id) => getNode(plan, id)).filter(Boolean);
-    const lastNode = transcript[transcript.length - 1];
-    const nextChoices = (!completed && lastNode)
-      ? getChildren(plan, lastNode.id).sort((a, b) => scoreNodePriority(b) - scoreNodePriority(a))
-      : [];
-
-    // Sibling objections if last node is 'them' so user can pivot counterpart branch
-    let altCounterpartOptions = [];
-    if (!completed && lastNode && lastNode.speaker === 'them' && lastNode.parentId) {
-      altCounterpartOptions = getChildren(plan, lastNode.parentId).filter((n) => n.id !== lastNode.id);
-    }
-
-    const usedTactics = [...new Set(
-      transcript.filter((n) => n.speaker === 'me').map((n) => getTacticById(n.tacticId).name),
-    )];
-
+    ensure(plan);
+    const stats = getStats(plan);
+    const transcript = pathIds.map((id) => plan.nodes[id]).filter(Boolean);
+    const current = transcript.at(-1);
+    const choices = !complete && current ? childrenOf(plan, current).sort((a, b) => scoreNodePriority(b) - scoreNodePriority(a)) : [];
+    const alternates = !complete && current?.speaker === 'them' && current.parentId
+      ? childrenOf(plan, plan.nodes[current.parentId]).filter((n) => n.id !== current.id) : [];
+    const unanswered = stats.riskiestUnanswered || stats.highestRiskOverall || null;
     rootEl.innerHTML = `
       <div class="rehearse-stage">
-        <div class="stat-grid" aria-label="Rehearsal readiness statistics">
-          <div class="stat-card">
-            <div class="stat-value">${stats.readinessScore}%</div>
-            <div class="stat-label">Readiness Score (likelihood-weighted)</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value">${stats.completedLeaves} / ${stats.totalLeaves}</div>
-            <div class="stat-label">Paths Completed (${stats.leafCoveragePct}% coverage)</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value">${stats.practicedObjections} / ${stats.totalObjections}</div>
-            <div class="stat-label">Objections Practiced (${stats.objectionCoveragePct}%)</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value">${stats.sessions}</div>
-            <div class="stat-label">Completed Runs</div>
-          </div>
+        <div class="stat-grid" aria-label="Readiness statistics">
+          <div class="stat-card"><div class="stat-value">${stats.readinessScore ?? stats.readinessPct ?? 0}%</div><div class="stat-label">Readiness</div></div>
+          <div class="stat-card"><div class="stat-value">${stats.visitedNodes || 0} / ${stats.totalNodes || 0}</div><div class="stat-label">Moves rehearsed</div></div>
+          <div class="stat-card"><div class="stat-value">${stats.practicedObjections || 0} / ${stats.totalObjections || 0}</div><div class="stat-label">Objections answered</div></div>
         </div>
-
-        ${completed ? `<section class="card" aria-label="Readiness Summary">
-          <div class="card-body">
-            <h2 class="section-title" style="margin:0 0 0.35rem;">Readiness Summary</h2>
-            <p style="margin:0;">${stats.completedLeaves} of ${stats.totalLeaves} paths completed (${stats.leafCoveragePct}% coverage); ${stats.practicedObjections} of ${stats.totalObjections} objections practiced (${stats.objectionCoveragePct}% objection coverage).</p>
-            <p style="margin:0.3rem 0 0;">Risk review: ${stats.riskiestUnanswered
-              ? `unrehearsed high-priority objection — ${escapeHtml(stats.riskiestUnanswered.line)} (${escapeHtml(RISK_LABELS[stats.riskiestUnanswered.risk])} risk)`
-              : 'all objections rehearsed; review the highest-risk objection below.'}</p>
-          </div>
-        </section>` : ''}
-
-        ${stats.riskiestUnanswered ? `
-          <div class="card risk-callout-card" aria-label="Riskiest unanswered objection">
-            <div class="card-body" style="display:flex; flex-direction:column; gap:0.55rem;">
-              <div class="tree-node-meta">
-                <span class="badge risk-high">Riskiest Unanswered Objection</span>
-                <span class="badge">Move ${stats.riskiestUnanswered.depth}</span>
-                <span class="badge likelihood-${escapeHtml(stats.riskiestUnanswered.likelihood)}">
-                  ${escapeHtml(LIKELIHOOD_LABELS[stats.riskiestUnanswered.likelihood])}
-                </span>
-                <span class="badge risk-${escapeHtml(stats.riskiestUnanswered.risk)}">
-                  ${escapeHtml(RISK_LABELS[stats.riskiestUnanswered.risk])}
-                </span>
-              </div>
-              <p style="margin:0; font-weight:600; font-size:0.95rem;">${escapeHtml(stats.riskiestUnanswered.line)}</p>
-              <p class="muted" style="font-size:0.82rem;">${escapeHtml(stats.riskiestUnanswered.reason)}</p>
-              <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                <button type="button" class="btn btn-primary btn-sm" id="practice-riskiest-btn" data-target-node="${escapeHtml(stats.riskiestUnanswered.id)}">
-                  Practice This Objection
-                </button>
-                <button type="button" class="btn btn-secondary btn-sm" id="inspect-riskiest-btn" data-jump-node="${escapeHtml(stats.riskiestUnanswered.id)}">
-                  Edit in Tree
-                </button>
-              </div>
-            </div>
-          </div>
-        ` : `
-          <div class="card" style="border-color:var(--me-border); background:var(--me-bg);">
-            <div class="card-body">
-              <strong style="color:var(--me-ink);">All ${stats.totalObjections} counterpart objections have been practiced!</strong>
-              ${stats.highestRiskOverall ? `
-                <p class="muted" style="margin-top:0.25rem; color:var(--me-ink);">
-                  Highest-risk objection to keep sharp: ${escapeHtml(stats.highestRiskOverall.line)}
-                </p>
-              ` : ''}
-            </div>
-          </div>
-        `}
-
-        ${remoteBanner ? `
-          <div class="card" style="border-color:var(--tactic-border); background:var(--tactic-bg);">
-            <div class="card-body" style="padding:0.75rem 1rem; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
-              <span style="font-size:0.85rem; color:var(--tactic-ink);">
-                <strong>Live Partner Sync (${escapeHtml(remoteBanner.at)}):</strong>
-                ${escapeHtml(remoteBanner.senderName)} rehearsed Move ${remoteBanner.moveDepth}${remoteBanner.completed ? ' and completed a run!' : '.'}
-              </span>
-              <button type="button" class="btn btn-ghost btn-sm" id="dismiss-remote-banner">Dismiss</button>
-            </div>
-          </div>
-        ` : ''}
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="section-title" style="margin:0;">Live Rehearsal — ${escapeHtml(plan.setup.title)}</h2>
-              <p class="muted" style="font-size:0.82rem;">Goal: ${escapeHtml(plan.setup.goal)}</p>
-            </div>
-            <div style="display:flex; gap:0.45rem; flex-wrap:wrap; align-items:center;">
-              <label style="display:inline-flex; align-items:center; gap:0.35rem; font-size:0.8rem; cursor:pointer;">
-                <input type="checkbox" id="toggle-auto-counterpart" ${autoCounterpart ? 'checked' : ''}>
-                Auto-play counterpart
-              </label>
-              <button type="button" class="btn btn-secondary btn-sm" id="rehearse-restart-btn">Restart Run</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="rehearse-reset-stats-btn">Reset Stats</button>
-            </div>
-          </div>
-
-          <div class="card-body" style="display:flex; flex-direction:column; gap:1rem;">
-            <div class="rehearse-dialogue" aria-label="Rehearsal dialogue transcript">
-              ${transcript.map((node) => {
-                const isMe = node.speaker === 'me';
-                const tactic = getTacticById(node.tacticId);
-                return `
-                  <div class="dialogue-bubble ${isMe ? 'bubble-me' : 'bubble-them'}">
-                    <div class="tree-node-meta" style="margin-bottom:0.3rem;">
-                      <span class="badge">Move ${node.depth}</span>
-                      <span class="badge speaker-badge ${isMe ? 'speaker-me' : 'speaker-them'}">
-                        ${isMe ? 'You' : escapeHtml(plan.setup.counterpart || 'Counterpart')}
-                      </span>
-                      ${isMe ? `<span class="badge tactic-tag">${escapeHtml(tactic.name)}</span>` : `
-                        <span class="badge likelihood-${escapeHtml(node.likelihood)}">${escapeHtml(LIKELIHOOD_LABELS[node.likelihood])}</span>
-                      `}
-                    </div>
-                    <p style="margin:0 0 0.25rem; font-weight:600; font-size:0.93rem;">${escapeHtml(node.line)}</p>
-                    ${node.reason ? `<p class="muted" style="font-size:0.8rem;">${escapeHtml(node.reason)}</p>` : ''}
-                  </div>
-                `;
-              }).join('')}
-            </div>
-
-            ${altCounterpartOptions.length > 0 ? `
-              <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap; font-size:0.8rem; color:var(--ink-secondary);">
-                <span>Try alternate counterpart pushback:</span>
-                ${altCounterpartOptions.map((alt) => `
-                  <button type="button" class="btn btn-ghost btn-sm" data-switch-counterpart="${escapeHtml(alt.id)}">
-                    Switch to “${escapeHtml(alt.line.slice(0, 44))}…”
-                  </button>
-                `).join('')}
-              </div>
-            ` : ''}
-
-            ${completed ? `
-              <div class="rehearse-complete-box" role="status">
-                <div class="tree-node-meta" style="margin-bottom:0.4rem;">
-                  <span class="badge speaker-badge speaker-me">Rehearsal Complete</span>
-                  <span class="badge">Readiness: ${stats.readinessScore}%</span>
-                  <span class="badge">Coverage: ${stats.leafCoveragePct}%</span>
-                </div>
-                <h3 style="margin:0 0 0.35rem; font-size:1.05rem;">5-Move Path Completed</h3>
-                <p class="muted" style="margin-bottom:0.65rem;">
-                  Tactics practiced in this run: <strong>${escapeHtml(usedTactics.join(', ') || 'Core alignment')}</strong>.
-                </p>
-                <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
-                  <button type="button" class="btn btn-primary" id="rehearse-next-unvisited-btn">
-                    Practice Next Unvisited Branch
-                  </button>
-                  <button type="button" class="btn btn-secondary" data-app-action="show-tree">
-                    Inspect Move Tree
-                  </button>
-                </div>
-              </div>
-            ` : nextChoices.length > 0 ? `
-              <div>
-                <h3 style="margin:0 0 0.6rem; font-size:0.95rem;">
-                  ${nextChoices[0].speaker === 'me'
-                    ? `Choose Your Move ${nextChoices[0].depth} Response:`
-                    : `Select Counterpart’s Move ${nextChoices[0].depth} Reaction:`}
-                </h3>
-                <div class="rehearse-choices">
-                  ${nextChoices.map((choice) => {
-                    const isMe = choice.speaker === 'me';
-                    const tactic = getTacticById(choice.tacticId);
-                    const visited = stats.visitedSet.has(choice.id);
-                    return `
-                      <button type="button" class="choice-card" data-rehearse-choice="${escapeHtml(choice.id)}">
-                        <div class="tree-node-meta">
-                          <span class="badge">Move ${choice.depth}</span>
-                          <span class="badge ${isMe ? 'tactic-tag' : `risk-${escapeHtml(choice.risk)}`}">
-                            ${isMe ? escapeHtml(tactic.name) : escapeHtml(RISK_LABELS[choice.risk])}
-                          </span>
-                          <span class="badge likelihood-${escapeHtml(choice.likelihood)}">
-                            ${escapeHtml(LIKELIHOOD_LABELS[choice.likelihood])}
-                          </span>
-                          ${visited ? '<span class="badge">Practiced</span>' : '<span class="badge speaker-badge speaker-me">New Path</span>'}
-                        </div>
-                        <p style="margin:0.25rem 0 0.2rem; font-weight:600; font-size:0.92rem;">${escapeHtml(choice.line)}</p>
-                        <p class="muted" style="font-size:0.8rem;">${escapeHtml(choice.reason)}</p>
-                      </button>
-                    `;
-                  }).join('')}
-                </div>
-              </div>
-            ` : `
-              <div class="rehearse-complete-box">
-                <p class="muted">This branch has no further moves. Restart to explore another path.</p>
-                <button type="button" class="btn btn-primary btn-sm" id="rehearse-restart-inline">Restart Run</button>
-              </div>
-            `}
-          </div>
-        </div>
-      </div>
-    `;
-
-    bindEvents(plan);
+        ${complete ? `<section class="card" aria-label="Readiness Summary"><div class="card-body"><h2 class="section-title">Readiness Summary</h2><p>${stats.readinessScore ?? stats.readinessPct ?? 0}% move coverage · ${stats.objectionCoveragePct ?? 0}% objection coverage · ${stats.completedLeaves || 0}/${stats.totalLeaves || 0} end branches completed.</p><p><strong>Unrehearsed shortcuts:</strong> ${stats.totalNodes - (stats.visitedNodes || 0)} moves remain. ${stats.riskiestUnanswered ? `Riskiest unanswered objection: ${escapeHtml(stats.riskiestUnanswered.line)} (${escapeHtml(RISK_LABELS[riskOf(stats.riskiestUnanswered)] || riskOf(stats.riskiestUnanswered))}).` : 'No unanswered objections remain.'}</p>${unrehearsed.length ? `<div class="rehearse-choices" aria-label="Unrehearsed branch shortcuts">${unrehearsed.map((n) => `<button class="btn btn-ghost btn-sm" type="button" data-practice-node="${escapeHtml(n.id)}">Move ${n.depth}: ${escapeHtml(n.label || n.line.slice(0, 48))}</button>`).join('')}</div>` : ''}<div class="rehearse-choices"><button class="btn btn-primary" id="practice-risk" type="button" ${unanswered ? '' : 'disabled'}>Practice riskiest objection</button><button class="btn btn-secondary" id="restart-run" type="button">Practice another path</button></div></div></section>` : ''}
+        <section class="card"><div class="card-header"><div><h2 class="section-title" style="margin:0">Live Rehearsal · ${escapeHtml(plan.setup?.title || 'Conversation')}</h2><p class="muted">Move ${current?.depth ?? 0} of 5 · ${escapeHtml(plan.setup?.goal || '')}</p></div><div class="rehearse-controls"><label><input id="auto-counterpart" type="checkbox" ${autoCounterpart ? 'checked' : ''}> Auto-play counterpart</label><label><input id="show-hints" type="checkbox" ${showHints ? 'checked' : ''}> Show hints</label><button class="btn btn-secondary btn-sm" id="restart-run" type="button">Restart</button><button class="btn btn-ghost btn-sm" id="reset-visits" type="button">Reset stats</button></div></div>
+          <div class="card-body"><div class="rehearse-dialogue" aria-label="Conversation so far">${transcript.map((n) => { const me = n.speaker === 'me'; const tactic = getTacticById(n.tacticId); return `<article class="dialogue-bubble ${me ? 'bubble-me' : 'bubble-them'}"><div class="tree-node-meta"><span class="badge">Move ${n.depth}</span><span class="badge">${me ? 'You' : escapeHtml(plan.setup?.counterpart || 'Counterpart')}</span>${me ? `<span class="badge tactic-tag">${escapeHtml(tactic.name)}</span>` : ''}</div><p><strong>${escapeHtml(n.line)}</strong></p>${showHints && n.reason ? `<p class="muted">${escapeHtml(n.reason)}</p>` : ''}</article>`; }).join('')}</div>
+            ${alternates.length ? `<div class="rehearse-choices"><strong>Try another counterpart response:</strong>${alternates.map((n) => `<button class="choice-card" type="button" data-alternate="${escapeHtml(n.id)}">${escapeHtml(n.line)}</button>`).join('')}</div>` : ''}
+            ${choices.length ? `<h3>${choices[0].speaker === 'me' ? 'Choose your next move' : 'Choose the counterpart response'}</h3><div class="rehearse-choices">${choices.map((n) => { const tactic = getTacticById(n.tacticId); const practiced = (n.rehearsedCount || 0) > 0; return `<button type="button" class="choice-card" data-choice="${escapeHtml(n.id)}"><div class="tree-node-meta"><span class="badge">Move ${n.depth}</span><span class="badge">${n.speaker === 'me' ? escapeHtml(tactic.name) : escapeHtml(RISK_LABELS[riskOf(n)] || riskOf(n))}</span><span class="badge">${practiced ? 'Practiced' : 'New branch'}</span></div><p><strong>${escapeHtml(n.line)}</strong></p>${showHints ? `<p class="muted">${escapeHtml(n.reason || '')}</p>` : ''}</button>`; }).join('')}</div>` : complete ? '<p class="rehearse-complete-box" role="status">This practice path is complete. Use the summary to choose another branch.</p>' : '<p class="muted">This branch has no further moves. Restart to explore another path.</p>'}
+          </div></section>
+      </div>`;
+    rootEl.querySelectorAll('[data-choice]').forEach((b) => b.addEventListener('click', () => choose(b.dataset.choice)));
+    rootEl.querySelectorAll('[data-alternate]').forEach((b) => b.addEventListener('click', () => { const ix = pathIds.lastIndexOf(current.id); if (ix >= 0) pathIds = [...pathIds.slice(0, ix), b.dataset.alternate]; complete = false; visit([b.dataset.alternate]); render(); }));
+    rootEl.querySelectorAll('#restart-run').forEach((b) => b.addEventListener('click', () => { begin(); render(); }));
+    rootEl.querySelector('#practice-risk')?.addEventListener('click', () => { if (unanswered) { begin(unanswered.id); render(); } });
+    rootEl.querySelectorAll('[data-practice-node]').forEach((b) => b.addEventListener('click', () => { begin(b.dataset.practiceNode); render(); }));
+    rootEl.querySelector('#auto-counterpart')?.addEventListener('change', (e) => { autoCounterpart = e.target.checked; begin(); render(); });
+    rootEl.querySelector('#show-hints')?.addEventListener('change', (e) => { showHints = e.target.checked; render(); });
+    rootEl.querySelector('#reset-visits')?.addEventListener('click', () => { store.resetRehearsalCounts?.(); begin(); render(); onToast?.('Rehearsal history cleared.', 'info'); });
   }
-
-  function bindEvents(plan) {
-    rootEl.querySelectorAll('[data-rehearse-choice]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        advanceWithChoice(plan, btn.dataset.rehearseChoice);
-      });
-    });
-
-    rootEl.querySelectorAll('[data-switch-counterpart]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        switchLastCounterpartBranch(plan, btn.dataset.switchCounterpart);
-      });
-    });
-
-    rootEl.querySelector('#toggle-auto-counterpart')?.addEventListener('change', (e) => {
-      autoCounterpart = e.target.checked;
-      startSession(plan, { preferUnvisited: true });
-    });
-
-    const restartHandler = () => {
-      startSession(plan, { preferUnvisited: true });
-    };
-    rootEl.querySelector('#rehearse-restart-btn')?.addEventListener('click', restartHandler);
-    rootEl.querySelector('#rehearse-next-unvisited-btn')?.addEventListener('click', restartHandler);
-    rootEl.querySelector('#rehearse-restart-inline')?.addEventListener('click', restartHandler);
-
-    rootEl.querySelector('#rehearse-reset-stats-btn')?.addEventListener('click', () => {
-      store.resetRehearsalHistory();
-      startSession(plan, { preferUnvisited: true });
-      onToast?.('Rehearsal history cleared for this plan.', 'info');
-    });
-
-    rootEl.querySelector('#practice-riskiest-btn')?.addEventListener('click', (e) => {
-      const targetId = e.currentTarget.dataset.targetNode;
-      startSession(plan, { targetNodeId: targetId, preferUnvisited: true });
-    });
-
-    rootEl.querySelector('#inspect-riskiest-btn')?.addEventListener('click', (e) => {
-      const targetId = e.currentTarget.dataset.jumpNode;
-      if (targetId) onJumpToNode?.(targetId);
-    });
-
-    rootEl.querySelector('#dismiss-remote-banner')?.addEventListener('click', () => {
-      remoteBanner = null;
-      render();
-    });
-  }
-
   return { render };
 }
