@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="5-Moves-Ahead Conversation Planner — map a negotiation or difficult conversation 5 levels deep, rehearse branches, and export a one-page cheat sheet.">
+  <meta name="theme-color" content="#1e3a5f">
+  <title>5 Moves Ahead — Conversation Planner</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231e3a5f'/%3E%3Ccircle cx='8' cy='16' r='3' fill='%23ffffff'/%3E%3Ccircle cx='22' cy='9' r='3' fill='%2360a5fa'/%3E%3Ccircle cx='22' cy='23' r='3' fill='%2334d399'/%3E%3Cpath d='M11 15L19 10M11 17L19 22' stroke='%23ffffff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="header-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 36 36" width="36" height="36" fill="none">
+              <rect width="36" height="36" rx="10" fill="#1e3a5f"/>
+              <circle cx="9" cy="18" r="3.2" fill="#ffffff"/>
+              <circle cx="25" cy="10" r="3.2" fill="#93c5fd"/>
+              <circle cx="25" cy="26" r="3.2" fill="#6ee7b7"/>
+              <path d="M12 16.5L22 11.2M12 19.5L22 24.8" stroke="#e2e8f0" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1 class="brand-title">5 Moves Ahead</h1>
+            <p class="brand-subtitle">Persuasion &amp; Negotiation Planner</p>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <span class="privacy-pill" title="All plans stay on your device unless you share them">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M8 1.5L3 3.7v3.8c0 3.2 2.1 6.1 5 7 2.9-.9 5-3.8 5-7V3.7L8 1.5z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+            </svg>
+            On-Device
+          </span>
+          <button type="button" id="open-tactics-btn" class="btn btn-secondary btn-sm">
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+              <path d="M2.5 3.5A1.5 1.5 0 014 2h8.5v11.5H4A1.5 1.5 0 002.5 15V3.5z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+              <path d="M5.5 5.5h4.5M5.5 8.5h4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            Tactic Library
+          </button>
+        </div>
+      </div>
+
+      <nav class="app-nav" aria-label="Workspace sections">
+        <button type="button" class="nav-btn is-active" data-nav="setup">
+          <span class="nav-step">1</span>
+          <span>Setup</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="tree">
+          <span class="nav-step">2</span>
+          <span>Move Tree</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="rehearse">
+          <span class="nav-step">3</span>
+          <span>Rehearse</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="export">
+          <span class="nav-step">4</span>
+          <span>Cheat Sheet</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="share">
+          <span class="nav-step">5</span>
+          <span>Share P2P</span>
+        </button>
+      </nav>
+    </header>
+
+    <main class="app-main">
+      <section id="view-setup" class="app-view is-active" data-view="setup" aria-label="Conversation Setup">
+        <div class="view-placeholder card">
+          <div class="card-body">
+            <h2 class="section-title">Conversation Setup</h2>
+            <p class="muted">Define your goal, counterpart, tone, stakes, and expected objections to build a 5-level branching move tree.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-tree" class="app-view" data-view="tree" hidden aria-label="Branching Move Tree">
+        <div class="view-placeholder card">
+          <div class="card-body">
+            <h2 class="section-title">5-Level Move Tree</h2>
+            <p class="muted">Inspect, edit, collapse, and prune your branching conversation moves.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-rehearse" class="app-view" data-view="rehearse" hidden aria-label="Rehearsal Mode">
+        <div class="view-placeholder card">
+          <div class="card-body">
+            <h2 class="section-title">Rehearsal Mode</h2>
+            <p class="muted">Practice your conversation path against counterpart objections and review readiness.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-export" class="app-view" data-view="export" hidden aria-label="Cheat Sheet Export">
+        <div class="view-placeholder card">
+          <div class="card-body">
+            <h2 class="section-title">One-Page Cheat Sheet</h2>
+            <p class="muted">Preview and print or download your one-page PDF cheat sheet.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-share" class="app-view" data-view="share" hidden aria-label="Peer-to-Peer Share">
+        <div class="view-placeholder card">
+          <div class="card-body">
+            <h2 class="section-title">Share &amp; Sync (P2P)</h2>
+            <p class="muted">Pair directly with a teammate using a QR code or short room code — no server required.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <p>
+        <strong>Local &amp; grounded:</strong> Plans stay on your device unless you share them.
+        Suggested moves are built from your inputs and the built-in tactics library — not a prediction of real human behavior.
+      </p>
+    </footer>
+  </div>
+
+  <!-- Print-only root for one-page cheat sheet -->
+  <section id="print-root" class="print-root" aria-hidden="true"></section>
+
+  <!-- Tactic Library Modal -->
+  <div id="tactics-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="tactics-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="tactics-modal-title" class="modal-title">Persuasion &amp; Negotiation Tactics</h2>
+          <p class="modal-subtitle">Plain-language moves with when to use each and what to watch out for.</p>
+        </div>
+        <button type="button" class="icon-btn modal-close-btn" data-close-modal aria-label="Close tactic library">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="tactics-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
